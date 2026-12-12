@@ -1,0 +1,35 @@
+# Fly.io config. `fly launch --copy-config --no-deploy` will ask you to pick a unique app name.
+app = "simple-reviewer"
+primary_region = "iad"
+
+# Reviews run from an in-memory queue after the webhook has already been answered (202),
+# so Fly sees an idle machine and would stop it mid-review. Keep exactly one machine running.
+swap_size_mb = 512
+
+[build]
+
+[env]
+  HOST = "0.0.0.0"
+  PORT = "3000"
+  WORK_DIR = "/tmp/simple-reviewer"
+  # Optional tuning, e.g. cap spend per review:
+  # CLAUDE_MAX_BUDGET_USD = "2"
+  # CLAUDE_MODEL = "sonnet"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/healthz"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
