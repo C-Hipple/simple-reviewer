@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { Auth, clientKey, loginPage, safeNext } from './auth.ts';
 import { isConfigured, type Config } from './config.ts';
 import { GitHubApp } from './github.ts';
 import { escapeHtml, page } from './html.ts';
@@ -10,6 +11,7 @@ import { convertManifestCode, saveCredentials, setupPage } from './setup.ts';
 import { routeEvent, verifySignature } from './webhooks.ts';
 
 const MAX_WEBHOOK_BYTES = 25 * 1024 * 1024; // GitHub caps payloads at 25 MB.
+const MAX_FORM_BYTES = 4096;
 
 export interface AppServer {
   server: Server;
@@ -37,6 +39,11 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   });
 }
 
+function redirect(res: ServerResponse, location: string, headers: Record<string, string> = {}): void {
+  res.writeHead(303, { location, ...headers });
+  res.end();
+}
+
 function send(res: ServerResponse, status: number, body: string | object, type?: string): void {
   const text = typeof body === 'string' ? body : JSON.stringify(body);
   res.writeHead(status, { 'content-type': type ?? (typeof body === 'string' ? 'text/plain; charset=utf-8' : 'application/json') });
@@ -61,11 +68,14 @@ function statusPill(record: ReviewRecord): string {
   return `<span class="pill ${cls}">${escapeHtml(record.status)}</span>`;
 }
 
-function dashboard(config: Config, reviewer: Reviewer | undefined, slug: string | undefined): string {
+function dashboard(config: Config, reviewer: Reviewer | undefined, slug: string | undefined, loggedIn: boolean): string {
+  const signOut = loggedIn
+    ? '<form method="post" action="/logout" style="float:right"><button type="submit" style="margin:0;background:var(--card);color:var(--fg);border:1px solid var(--line)">Sign out</button></form>'
+    : '';
   if (!reviewer) {
     return page(
       'Claude PR Reviewer',
-      `<h1>Claude PR Reviewer</h1>
+      `${signOut}<h1>Claude PR Reviewer</h1>
 <div class="card"><strong>Not configured yet.</strong> <a href="/setup">Create the GitHub App</a>, or set
 <code>GITHUB_APP_ID</code>, <code>GITHUB_PRIVATE_KEY_PATH</code> and <code>GITHUB_WEBHOOK_SECRET</code> in <code>.env</code> and restart.</div>`,
     );
@@ -87,7 +97,7 @@ function dashboard(config: Config, reviewer: Reviewer | undefined, slug: string 
   const appLink = slug ? `<a href="https://github.com/apps/${escapeHtml(slug)}/installations/new">choose repositories</a>` : '';
   return page(
     'Claude PR Reviewer',
-    `<h1>Claude PR Reviewer</h1>
+    `${signOut}<h1>Claude PR Reviewer</h1>
 <p class="muted">GitHub App ${escapeHtml(slug ?? config.appId)} · ${running} running, ${pending} queued · auto-approve ${config.autoApprove ? `at ${config.approveMinRating}/5 or higher` : 'off'} ${appLink ? `· ${appLink}` : ''}</p>
 <h2>Recent reviews</h2>
 ${rows ? `<div class="table-wrap"><table><thead><tr><th>Status</th><th>Pull request</th><th>Trigger</th><th>Result</th><th>Cost</th><th>Queued</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="muted">No reviews yet. Open a pull request in a repository the app is installed on.</p>'}`,
@@ -97,6 +107,7 @@ ${rows ? `<div class="table-wrap"><table><thead><tr><th>Status</th><th>Pull requ
 
 export function createAppServer(config: Config): AppServer {
   const setupState = randomBytes(16).toString('hex');
+  const auth = config.dashboardPassword ? new Auth(config.dashboardPassword) : undefined;
   let app: GitHubApp | undefined;
   let reviewer: Reviewer | undefined;
   let slug: string | undefined;
@@ -137,6 +148,29 @@ export function createAppServer(config: Config): AppServer {
     send(res, 202, { queued: record.id });
   }
 
+  async function handleLogin(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (!auth) return send(res, 404, 'Not found');
+    const html = 'text/html; charset=utf-8';
+    if (req.method === 'GET') {
+      if (auth.isAuthenticated(req)) return redirect(res, safeNext(url.searchParams.get('next')));
+      return send(res, 200, loginPage({ next: safeNext(url.searchParams.get('next')) }), html);
+    }
+    const form = new URLSearchParams((await readBody(req, MAX_FORM_BYTES)).toString('utf8'));
+    const next = safeNext(form.get('next'));
+    const client = clientKey(req);
+    if (auth.isThrottled(client)) {
+      log.warn('login rejected: too many failed attempts');
+      return send(res, 429, loginPage({ next, error: 'Too many failed attempts. Try again in a few minutes.' }), html);
+    }
+    if (!auth.checkPassword(form.get('password') ?? '')) {
+      auth.recordFailure(client);
+      log.warn('login failed: wrong password');
+      return send(res, 401, loginPage({ next, error: 'Wrong password.' }), html);
+    }
+    auth.clearFailures(client);
+    redirect(res, next, { 'set-cookie': auth.sessionCookie(req) });
+  }
+
   async function handleSetupCallback(url: URL, res: ServerResponse): Promise<void> {
     if (url.searchParams.get('state') !== setupState) return send(res, 400, 'Invalid or expired setup state. Start again at /setup.');
     const code = url.searchParams.get('code');
@@ -168,8 +202,17 @@ export function createAppServer(config: Config): AppServer {
     const handle = async () => {
       if (route === 'POST /webhook') return handleWebhook(req, res);
       if (route === 'GET /healthz') return send(res, 200, { ok: true, configured: Boolean(reviewer) });
-      if (!isLocalRequest(req)) return send(res, 404, 'Not found');
-      if (route === 'GET /') return send(res, 200, dashboard(config, reviewer, slug), 'text/html; charset=utf-8');
+      if (auth) {
+        if (url.pathname === '/login' && (req.method === 'GET' || req.method === 'POST')) return handleLogin(req, res, url);
+        if (route === 'POST /logout') return redirect(res, '/login', { 'set-cookie': auth.clearCookie(req) });
+        if (!auth.isAuthenticated(req)) {
+          if (url.pathname.startsWith('/api/')) return send(res, 401, { error: 'not signed in' });
+          return redirect(res, `/login?next=${encodeURIComponent(url.pathname + url.search)}`);
+        }
+      } else if (!isLocalRequest(req)) {
+        return send(res, 404, 'Not found');
+      }
+      if (route === 'GET /') return send(res, 200, dashboard(config, reviewer, slug, Boolean(auth)), 'text/html; charset=utf-8');
       if (route === 'GET /api/reviews') return send(res, 200, reviewer?.records ?? []);
       if (route === 'GET /setup') {
         if (reviewer) return send(res, 200, page('Already configured', '<h1>Already configured</h1><p>This server already has GitHub App credentials. <a href="/">Dashboard</a></p>'), 'text/html; charset=utf-8');

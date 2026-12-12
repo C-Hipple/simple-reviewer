@@ -74,6 +74,7 @@ Set these in `.env` or the environment. All are optional except the three `GITHU
 | `GITHUB_WEBHOOK_SECRET` | | Webhook secret; deliveries with a bad signature are rejected |
 | `PORT` / `HOST` | `3000` / `127.0.0.1` | Where the server listens |
 | `PUBLIC_URL` | | Prefills the webhook URL on `/setup` |
+| `DASHBOARD_PASSWORD` | | Puts the dashboard and `/setup` behind a password login (see below). Unset = local requests only |
 | `CLAUDE_BIN` | `claude` | Path to the Claude Code CLI |
 | `CLAUDE_MODEL` | CLI default | e.g. `opus`, `sonnet`, or a full model name |
 | `CLAUDE_EFFORT` | CLI default | `low`, `medium`, `high`, `xhigh` or `max` |
@@ -96,7 +97,7 @@ The PR is untrusted input, and it runs on your machine under your Claude login. 
 - Claude Code runs in `--restricted` mode with only the `Read`, `Grep` and `Glob` tools. It has no shell, no network tools, no MCP servers, and no edits. User, project and local settings are ignored, so a PR can't add hooks through `.claude/settings.json`. File access is limited to the checkout.
 - The checkout uses no global git config, filters, hooks or LFS. Symlinks are checked out as plain files, so a PR can't point Claude at files outside the repository.
 - The app's GitHub credentials (`GITHUB_*` variables) are not passed to Claude.
-- Webhooks must carry a valid signature. The dashboard and `/setup` are only served to requests made directly on this machine, not to requests relayed through a tunnel.
+- Webhooks must carry a valid signature. By default the dashboard and `/setup` are only served to requests made directly on this machine, not to requests relayed through a tunnel. To reach them remotely, set `DASHBOARD_PASSWORD`: they then require a login instead, and the session is kept in a cookie (HttpOnly, SameSite=Lax, 30 days, `Secure` when the request came over https). The cookie is signed with a key derived from the password, so changing the password signs everyone out. Failed logins are rate limited per client. Serve it over https when you expose it, since the password is sent in the clear otherwise. `/webhook` (signature-checked) and `/healthz` never need the login.
 - Prompt injection is still possible: a PR can contain text meant to talk the reviewer into approving. The prompt tells Claude to treat PR content as data and flag such attempts. For repositories where you don't trust every contributor, set `AUTO_APPROVE=false`.
 - On a public repository, anyone who opens a PR starts a review that uses your Claude account. Install the app on public repositories only if you're fine with that.
 

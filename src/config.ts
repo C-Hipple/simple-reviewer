@@ -7,6 +7,11 @@ export interface Config {
   host: string;
   /** Public base URL GitHub can reach (used only to prefill the setup page). */
   publicUrl: string | undefined;
+  /**
+   * When set, the dashboard and setup pages sit behind a password login (and can be reached
+   * through a tunnel or proxy). When unset they are only served to requests from this machine.
+   */
+  dashboardPassword: string | undefined;
 
   githubApiUrl: string;
   appId: string | undefined;
@@ -71,6 +76,7 @@ export function loadConfig(): Config {
     port: int('PORT', 3000),
     host: str('HOST') ?? '127.0.0.1',
     publicUrl: str('PUBLIC_URL')?.replace(/\/+$/, ''),
+    dashboardPassword: process.env.DASHBOARD_PASSWORD || undefined,
 
     githubApiUrl: (str('GITHUB_API_URL') ?? 'https://api.github.com').replace(/\/+$/, ''),
     appId: str('GITHUB_APP_ID'),

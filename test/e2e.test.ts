@@ -131,6 +131,7 @@ describe('webhook to posted review', () => {
       port: 0,
       host: '127.0.0.1',
       publicUrl: undefined,
+      dashboardPassword: undefined,
       githubApiUrl: githubUrl,
       appId: '123',
       privateKey: privateKey.export({ type: 'pkcs1', format: 'pem' }).toString(),
