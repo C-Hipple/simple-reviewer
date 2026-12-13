@@ -1,7 +1,7 @@
 name: Claude Code PR review
 description: >-
-  Reviews a pull request with Claude Code (or Hermes Agent on OpenRouter), posts inline comments and a summary with a 1-5 rating,
-  and fails the job when it finds blocking issues so a required check can stop the merge.
+  Reviews a pull request with Claude Code (or a built-in agent that calls the Claude API or OpenRouter directly), posts inline
+  comments and a summary with a 1-5 rating, and fails the job when it finds blocking issues so a required check can stop the merge.
 author: C-Hipple
 branding:
   icon: check-circle
@@ -10,16 +10,24 @@ branding:
 inputs:
   agent:
     description: >-
-      Which agent runs the review: claude (Claude Code, the default) or hermes (Hermes Agent with a model on
-      OpenRouter, which needs openrouter-api-key). Set it from a repository variable to switch without editing the
-      workflow (see the README).
+      Which agent runs the review: claude (Claude Code, the default) or builtin (this action's own agent harness,
+      which calls the model's API directly with built-in read-only tools). Set it from a repository variable to
+      switch without editing the workflow (see the README). hermes is a deprecated alias for builtin on OpenRouter.
     required: false
     default: claude
+  provider:
+    description: >-
+      Where the builtin agent's model runs: anthropic (the Claude API, needs anthropic-api-key) or openrouter (any
+      tool-calling model on OpenRouter, needs openrouter-api-key). Default: openrouter when the model is an OpenRouter
+      slug such as openai/gpt-5.5, anthropic for any other model name, and otherwise whichever key is set.
+    required: false
   openrouter-api-key:
-    description: OpenRouter API key, used when agent is hermes.
+    description: OpenRouter API key, for the builtin agent with provider openrouter.
     required: false
   anthropic-api-key:
-    description: Anthropic API key. Set this or claude-code-oauth-token (from `claude setup-token`), unless the runner already has a Claude login.
+    description: >-
+      Anthropic API key. With agent claude, set this or claude-code-oauth-token (from `claude setup-token`), unless the
+      runner already has a Claude login. The builtin agent needs it for provider anthropic.
     required: false
   claude-code-oauth-token:
     description: Claude Code OAuth token from `claude setup-token`, to bill a Claude subscription instead of the API.
@@ -39,15 +47,17 @@ inputs:
   model:
     description: >-
       Model to review with. For claude, a Claude model such as opus, sonnet or a full name (default claude-opus-5-5).
-      For hermes, an OpenRouter model slug such as anthropic/claude-opus-5.5 (the default), openai/gpt-5.5 or
-      google/gemini-3.6-flash.
+      For builtin, a Claude API model ID (default claude-opus-5-5) or an OpenRouter slug such as
+      anthropic/claude-opus-5.5 (the OpenRouter default), openai/gpt-5.5 or google/gemini-3.6-flash.
     required: false
   effort:
-    description: Reasoning effort, low, medium, high, xhigh or max. With hermes it is passed on to the model where OpenRouter supports it.
+    description: Reasoning effort, low, medium, high, xhigh or max. On OpenRouter it is passed on where the model supports it.
     required: false
     default: high
   max-budget-usd:
-    description: Spending cap per review (claude only).
+    description: >-
+      Spending cap per review. Claude Code stops at it; the builtin agent asks the model to submit what it has once the
+      cost reaches it (when the cost is known: OpenRouter reports it, and the Claude API's is estimated from list prices).
     required: false
   timeout-minutes:
     description: Kill the review if it runs longer than this.
@@ -71,10 +81,6 @@ inputs:
     description: Claude Code version to install when the runner has no `claude` on PATH (any value other than latest always installs that version).
     required: false
     default: latest
-  hermes-version:
-    description: Hermes Agent version to install from PyPI when agent is hermes and the runner has no `hermes` on PATH (any value other than latest always installs that version).
-    required: false
-    default: latest
 
 outputs:
   rating:
@@ -87,7 +93,7 @@ outputs:
     description: Whether the review passed the gate.
     value: ${{ steps.review.outputs.passed }}
   cost-usd:
-    description: What the review cost, as reported by Claude Code.
+    description: What the review cost, as reported by Claude Code or OpenRouter, or estimated from list prices for the Claude API.
     value: ${{ steps.review.outputs.cost-usd }}
   summary-url:
     description: Link to the summary comment on the PR.
@@ -107,7 +113,7 @@ runs:
 
     - name: Find Claude Code
       id: claude
-      if: inputs.agent != 'hermes'
+      if: inputs.agent != 'builtin' && inputs.agent != 'hermes'
       shell: bash
       env:
         CLAUDE_VERSION: ${{ inputs.claude-version }}
@@ -118,7 +124,7 @@ runs:
 
     - name: Check Node.js
       id: node
-      if: inputs.agent != 'hermes' && steps.claude.outputs.bin == ''
+      if: inputs.agent != 'builtin' && inputs.agent != 'hermes' && steps.claude.outputs.bin == ''
       shell: bash
       run: |
         if command -v npm >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
@@ -128,14 +134,14 @@ runs:
         fi
 
     - name: Set up Node.js
-      if: inputs.agent != 'hermes' && steps.claude.outputs.bin == '' && steps.node.outputs.ok != 'true'
+      if: inputs.agent != 'builtin' && inputs.agent != 'hermes' && steps.claude.outputs.bin == '' && steps.node.outputs.ok != 'true'
       uses: actions/setup-node@v4
       with:
         node-version: 24
 
     - name: Install Claude Code
       id: claude-install
-      if: inputs.agent != 'hermes' && steps.claude.outputs.bin == ''
+      if: inputs.agent != 'builtin' && inputs.agent != 'hermes' && steps.claude.outputs.bin == ''
       shell: bash
       env:
         CLAUDE_VERSION: ${{ inputs.claude-version }}
@@ -143,41 +149,6 @@ runs:
         prefix="$RUNNER_TEMP/claude-code"
         npm install --silent --no-fund --no-audit --prefix "$prefix" "@anthropic-ai/claude-code@$CLAUDE_VERSION"
         echo "bin=$prefix/node_modules/.bin/claude" >> "$GITHUB_OUTPUT"
-
-    - name: Check Python
-      id: python
-      if: inputs.agent == 'hermes'
-      shell: bash
-      run: |
-        if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] < (3, 15) else 1)'; then
-          echo "ok=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "ok=false" >> "$GITHUB_OUTPUT"
-        fi
-
-    - name: Set up Python
-      if: inputs.agent == 'hermes' && steps.python.outputs.ok != 'true'
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.13'
-
-    - name: Find or install Hermes Agent
-      id: hermes
-      if: inputs.agent == 'hermes'
-      shell: bash
-      env:
-        HERMES_VERSION: ${{ inputs.hermes-version }}
-      run: |
-        if command -v hermes >/dev/null && [ "$HERMES_VERSION" = "latest" ]; then
-          echo "bin=$(command -v hermes)" >> "$GITHUB_OUTPUT"
-        else
-          venv="$RUNNER_TEMP/hermes-agent"
-          python3 -m venv "$venv"
-          spec="hermes-agent"
-          [ "$HERMES_VERSION" = "latest" ] || spec="hermes-agent==$HERMES_VERSION"
-          "$venv/bin/pip" install --quiet --disable-pip-version-check "$spec"
-          echo "bin=$venv/bin/hermes" >> "$GITHUB_OUTPUT"
-        fi
 
     - name: Review
       id: review
@@ -188,7 +159,7 @@ runs:
         OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
         REVIEWER_BIN: ${{ steps.reviewer.outputs.bin }}
         REVIEWER_AGENT: ${{ inputs.agent }}
-        REVIEWER_HERMES_BIN: ${{ steps.hermes.outputs.bin }}
+        REVIEWER_PROVIDER: ${{ inputs.provider }}
         REVIEWER_GITHUB_TOKEN: ${{ inputs.github-token }}
         REVIEWER_CLAUDE_BIN: ${{ steps.claude.outputs.bin || steps.claude-install.outputs.bin }}
         REVIEWER_MIN_RATING: ${{ inputs.min-rating }}

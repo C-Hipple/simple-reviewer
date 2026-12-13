@@ -1,5 +1,6 @@
 //! End to end: runs the built binary the way action.yml does, against a fake GitHub API, the
-//! fake claude and hermes CLIs in tests/fixtures, and a real local git repository.
+//! fake claude CLI in tests/fixtures, fake model APIs for the built-in agent, and a real local
+//! git repository.
 #![cfg(unix)]
 
 use std::collections::HashMap;
@@ -117,11 +118,9 @@ impl Harness {
             .env("RUNNER_TEMP", work)
             .env("REVIEWER_GITHUB_TOKEN", TOKEN)
             .env("REVIEWER_CLAUDE_BIN", fixture("fake-claude"))
-            .env("REVIEWER_HERMES_BIN", fixture("fake-hermes"))
             .env("ANTHROPIC_API_KEY", "sk-test")
             .env("CLAUDE_CODE_OAUTH_TOKEN", "")
-            .env("FAKE_CLAUDE_LOG", self.log("claude"))
-            .env("FAKE_HERMES_LOG", self.log("hermes"));
+            .env("FAKE_CLAUDE_LOG", self.log("claude"));
         if let Some(review) = review {
             command.env("FAKE_CLAUDE_OUTPUT", review.to_string());
         }
@@ -161,10 +160,6 @@ impl Harness {
         let requests = self.requests.lock().unwrap();
         requests.iter().filter(|r| r.method == method && r.path.starts_with(prefix)).cloned().collect()
     }
-}
-
-fn value_after<'a>(args: &'a [String], flag: &str) -> &'a str {
-    &args[args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("missing {flag} in {args:?}")) + 1]
 }
 
 fn has_line(text: &str, line: &str) -> bool {
@@ -375,84 +370,243 @@ fn fails_the_job_and_says_so_on_the_pr_when_claude_code_fails() {
     assert!(summaries[0].body["body"].as_str().unwrap().contains("could not run"));
 }
 
-fn hermes_env<'a>(answer: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
-    let mut env =
-        vec![("REVIEWER_AGENT", "hermes"), ("OPENROUTER_API_KEY", "sk-or-test-key"), ("FAKE_HERMES_OUTPUT", answer)];
-    env.extend_from_slice(extra);
-    env
+/// A response the fake model API sends, in order.
+struct Canned {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+    headers: Vec<(&'static str, &'static str)>,
 }
 
-#[test]
-fn hermes_reviews_on_openrouter_and_posts_as_hermes() {
-    let h = Harness::new(Setup::default());
-    let review = json!({
+#[derive(Debug, Clone)]
+struct ModelRequest {
+    path: String,
+    headers: HashMap<String, String>,
+    body: Value,
+}
+
+/// A fake model API that answers with `responses` in order and records each request.
+fn start_model_api(responses: Vec<Canned>) -> (String, Arc<Mutex<Vec<ModelRequest>>>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    thread::spawn(move || {
+        let mut responses = responses.into_iter();
+        for mut request in server.incoming_requests() {
+            let headers = request
+                .headers()
+                .iter()
+                .map(|h| (h.field.as_str().as_str().to_ascii_lowercase(), h.value.as_str().to_string()))
+                .collect();
+            let mut text = String::new();
+            request.as_reader().read_to_string(&mut text).unwrap();
+            let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+            recorded.lock().unwrap().push(ModelRequest { path: request.url().to_string(), headers, body });
+            // A 400 is not retried, so running out of responses fails fast.
+            let canned = responses.next().unwrap_or(Canned {
+                status: 400,
+                content_type: "application/json",
+                body: json!({ "error": { "message": "no more canned responses" } }).to_string(),
+                headers: vec![],
+            });
+            let mut response = tiny_http::Response::from_string(canned.body)
+                .with_status_code(canned.status)
+                .with_header(tiny_http::Header::from_bytes("Content-Type", canned.content_type).unwrap());
+            for (name, value) in canned.headers {
+                response = response.with_header(tiny_http::Header::from_bytes(name, value).unwrap());
+            }
+            let _ = request.respond(response);
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), requests)
+}
+
+fn json_response(status: u16, body: Value) -> Canned {
+    Canned { status, content_type: "application/json", body: body.to_string(), headers: vec![] }
+}
+
+/// A Messages API reply streamed as server-sent events, one block at a time.
+fn anthropic_stream(content: &[Value], stop_reason: &str, input_tokens: u64, cache_read: u64, output: u64) -> Canned {
+    let usage = json!({ "input_tokens": input_tokens, "cache_read_input_tokens": cache_read, "cache_creation_input_tokens": 0, "output_tokens": 1 });
+    let mut events = vec![
+        json!({ "type": "message_start", "message": { "model": "claude-opus-5-5", "content": [], "usage": usage } }),
+    ];
+    for (index, block) in content.iter().enumerate() {
+        let (start, delta) = match block["type"].as_str().unwrap() {
+            "thinking" => (
+                json!({ "type": "thinking", "thinking": "", "signature": "" }),
+                json!({ "type": "signature_delta", "signature": block["signature"] }),
+            ),
+            "text" => (json!({ "type": "text", "text": "" }), json!({ "type": "text_delta", "text": block["text"] })),
+            "tool_use" => (
+                json!({ "type": "tool_use", "id": block["id"], "name": block["name"], "input": {} }),
+                json!({ "type": "input_json_delta", "partial_json": block["input"].to_string() }),
+            ),
+            other => panic!("no stream for {other}"),
+        };
+        events.push(json!({ "type": "content_block_start", "index": index, "content_block": start }));
+        events.push(json!({ "type": "ping" }));
+        events.push(json!({ "type": "content_block_delta", "index": index, "delta": delta }));
+        events.push(json!({ "type": "content_block_stop", "index": index }));
+    }
+    events.push(json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": { "output_tokens": output } }));
+    events.push(json!({ "type": "message_stop" }));
+    let body = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect();
+    Canned { status: 200, content_type: "text/event-stream", body, headers: vec![] }
+}
+
+fn blocking_review() -> Value {
+    json!({
         "rating": 2,
         "verdict": "request_changes",
         "summary": "Leaks the token ghs_actions_token.",
         "comments": [{ "path": "hello.txt", "line": 2, "side": "RIGHT", "severity": "major", "body": "This breaks parsing." }]
-    });
-    let answer = format!("Here is my review:\n```json\n{review}\n```");
-    let result = h.run(None, &hermes_env(&answer, &[]));
+    })
+}
+
+#[test]
+fn builtin_agent_reviews_with_the_claude_api_and_its_own_tools() {
+    let h = Harness::new(Setup::default());
+    let (url, requests) = start_model_api(vec![
+        Canned {
+            headers: vec![("retry-after", "0")],
+            ..json_response(
+                529,
+                json!({ "type": "error", "error": { "type": "overloaded_error", "message": "Overloaded" } }),
+            )
+        },
+        anthropic_stream(
+            &[
+                json!({ "type": "thinking", "signature": "sig-1" }),
+                json!({ "type": "text", "text": "Reading the file." }),
+                json!({ "type": "tool_use", "id": "toolu_1", "name": "Read", "input": { "file_path": "hello.txt" } }),
+            ],
+            "tool_use",
+            1000,
+            0,
+            100,
+        ),
+        anthropic_stream(
+            &[json!({ "type": "tool_use", "id": "toolu_2", "name": "submit_review", "input": blocking_review() })],
+            "tool_use",
+            0,
+            1100,
+            200,
+        ),
+    ]);
+    let result = h.run(None, &[("REVIEWER_AGENT", "builtin"), ("ANTHROPIC_BASE_URL", &url)]);
     assert_eq!(result.code, 1, "{}", result.stdout);
     assert!(h.calls("claude").is_empty(), "Claude Code is not run");
 
-    let calls = h.calls("hermes");
-    let call = &calls[0];
-    assert_eq!(call["checkedOut"], "true");
-    assert_eq!(call["sawGithubEnv"], "false", "GITHUB_* variables are not passed to Hermes");
-    assert_eq!(call["sawAnthropicKey"], "false", "Anthropic credentials are not passed to Hermes");
-    assert_eq!(call["OPENROUTER_API_KEY"], "sk-or-test-key");
-    // The checkout is gone by now, and cwd is the physical path, so compare from the work dir down.
-    let from_work_dir = |path: &str| path[path.find("/simple-reviewer-").expect("inside the work dir")..].to_string();
-    let safe_root = from_work_dir(&call["HERMES_WRITE_SAFE_ROOT"]);
-    assert!(safe_root.ends_with("/repo"), "{safe_root}");
-    assert_eq!(safe_root, from_work_dir(&call["cwd"]), "writes are confined to the checkout");
-    assert_eq!(call["HERMES_HOME"], call["HOME"]);
-    let args = h.args("hermes");
-    assert_eq!(value_after(&args, "-m"), "anthropic/claude-opus-5.5");
-    assert_eq!(value_after(&args, "-t"), "file");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3, "one retry after the 529, then two turns");
+    let first = &requests[1];
+    assert_eq!(first.path, "/v1/messages");
+    assert_eq!(first.headers["x-api-key"], "sk-test");
+    assert_eq!(first.headers["anthropic-version"], "2026-10-21");
+    assert_eq!(first.headers["anthropic-beta"], "server-side-fallback-2026-07-01");
+    assert_eq!(first.body["model"], "claude-opus-5-5");
+    assert_eq!(first.body["output_config"], json!({ "effort": "high" }));
+    assert_eq!(first.body["stream"], true);
+    let tools: Vec<&str> =
+        first.body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(tools, ["Read", "Grep", "Glob", "submit_review"]);
+    assert!(first.body["messages"][0]["content"][0]["text"].as_str().unwrap().contains("+world"));
+
+    // The second turn replays the first unchanged and carries the file the tool read.
+    let messages = requests[2].body["messages"].as_array().unwrap();
+    assert_eq!(messages[0], first.body["messages"][0]);
+    assert_eq!(messages[1]["content"][0], json!({ "type": "thinking", "thinking": "", "signature": "sig-1" }));
+    assert_eq!(messages[1]["content"][2]["input"], json!({ "file_path": "hello.txt" }));
+    assert_eq!(
+        messages[2]["content"][0],
+        json!({ "type": "tool_result", "tool_use_id": "toolu_1", "content": "     1\thello\n     2\tworld" })
+    );
 
     assert!(
-        result.stdout.contains("::error title=Hermes%3A major,file=hello.txt,line=2::This breaks parsing."),
+        result.stdout.contains("::error title=claude-opus-5-5%3A major,file=hello.txt,line=2::This breaks parsing."),
         "{}",
         result.stdout
     );
     let summaries = h.posted("POST", "/repos/o/r/issues/7/comments");
     let summary = summaries[0].body["body"].as_str().unwrap();
-    assert!(summary.contains("### Hermes review: ★★☆☆☆ (2/5)"), "{summary}");
+    assert!(summary.contains("### claude-opus-5-5 review: ★★☆☆☆ (2/5)"), "{summary}");
     assert!(!summary.contains(TOKEN), "the GitHub token is redacted");
-    assert!(summary.contains("[redacted]"));
-    assert!(has_line(&result.outputs, "cost-usd=0.17"), "{}", result.outputs);
+    // 1000 input at $4/M, 1100 cache reads at $0.20/M, 300 output at $20/M.
+    assert!(result.outputs.contains("cost-usd=0.0102"), "{}", result.outputs);
 }
 
 #[test]
-fn hermes_gets_the_model_input() {
+fn builtin_agent_reviews_with_an_openrouter_model() {
     let h = Harness::new(Setup::default());
-    let answer = json!({ "rating": 5, "verdict": "approve", "summary": "Good.", "comments": [] }).to_string();
-    let result = h.run(None, &hermes_env(&answer, &[("REVIEWER_MODEL", "openai/gpt-5")]));
+    let call = |id: &str, name: &str, arguments: Value| json!({ "id": id, "type": "function", "function": { "name": name, "arguments": arguments.to_string() } });
+    let reply = |calls: Vec<Value>| {
+        json_response(
+            200,
+            json!({
+                "choices": [{ "finish_reason": "tool_calls", "message": { "role": "assistant", "content": null, "tool_calls": calls } }],
+                "usage": { "prompt_tokens": 900, "completion_tokens": 50, "cost": 0.03 }
+            }),
+        )
+    };
+    let review = json!({ "rating": 5, "verdict": "approve", "summary": "Good.", "comments": [] });
+    let (url, requests) = start_model_api(vec![
+        reply(vec![call("call_1", "Grep", json!({ "pattern": "wor" }))]),
+        reply(vec![call("call_2", "submit_review", review)]),
+    ]);
+    let result = h.run(
+        None,
+        &[
+            ("REVIEWER_AGENT", "hermes"),
+            ("REVIEWER_MODEL", "openai/gpt-5.5"),
+            ("OPENROUTER_API_KEY", "sk-or-test-key"),
+            ("OPENROUTER_BASE_URL", &url),
+        ],
+    );
     assert_eq!(result.code, 0, "{}", result.stdout);
-    assert_eq!(value_after(&h.args("hermes"), "-m"), "openai/gpt-5");
-}
+    assert!(result.stdout.contains("::warning::`agent: hermes` is deprecated"), "{}", result.stdout);
 
-#[test]
-fn fails_the_job_when_the_hermes_run_fails_even_though_it_exits_0() {
-    let h = Harness::new(Setup::default());
-    let result = h.run(None, &hermes_env("", &[("FAKE_HERMES_FAIL", "1")]));
-    assert_eq!(result.code, 1);
-    let error = result.stdout.lines().find(|l| l.starts_with("::error::Hermes review failed: ")).unwrap_or_default();
-    assert!(error.contains("simulated failure"), "{}", result.stdout);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/chat/completions");
+    assert_eq!(requests[0].headers["authorization"], "Bearer sk-or-test-key");
+    assert_eq!(requests[0].body["model"], "openai/gpt-5.5");
+    assert_eq!(requests[0].body["reasoning"], json!({ "effort": "high" }));
+    let messages = requests[1].body["messages"].as_array().unwrap();
+    assert_eq!(messages[3], json!({ "role": "tool", "tool_call_id": "call_1", "content": "hello.txt:2: world" }));
+
     let summaries = h.posted("POST", "/repos/o/r/issues/7/comments");
-    let summary = summaries[0].body["body"].as_str().unwrap();
-    assert!(summary.contains("### Hermes review") && summary.contains("could not run"), "{summary}");
+    assert!(summaries[0].body["body"].as_str().unwrap().contains("### openai/gpt-5.5 review: ★★★★★ (5/5)"));
+    assert!(has_line(&result.outputs, "cost-usd=0.06"), "{}", result.outputs);
 }
 
 #[test]
-fn fails_clearly_without_an_openrouter_key() {
+fn builtin_agent_fails_the_job_when_the_api_rejects_it() {
     let h = Harness::new(Setup::default());
-    let result = h.run(None, &hermes_env("{}", &[("OPENROUTER_API_KEY", "")]));
+    let (url, requests) = start_model_api(vec![json_response(
+        401,
+        json!({ "type": "error", "error": { "type": "authentication_error", "message": "invalid x-api-key" } }),
+    )]);
+    let result = h.run(None, &[("REVIEWER_AGENT", "builtin"), ("ANTHROPIC_BASE_URL", &url)]);
     assert_eq!(result.code, 1);
+    assert_eq!(requests.lock().unwrap().len(), 1, "a 401 is not retried");
+    let error =
+        result.stdout.lines().find(|l| l.starts_with("::error::claude-opus-5-5 review failed: ")).unwrap_or_default();
+    assert!(error.contains("Anthropic API returned 401") && error.contains("invalid x-api-key"), "{}", result.stdout);
+    let summaries = h.posted("POST", "/repos/o/r/issues/7/comments");
+    assert!(summaries[0].body["body"].as_str().unwrap().contains("could not run"));
+}
+
+#[test]
+fn builtin_agent_needs_an_api_key_for_its_provider() {
+    let h = Harness::new(Setup::default());
+    let result =
+        h.run(None, &[("REVIEWER_AGENT", "builtin"), ("ANTHROPIC_API_KEY", ""), ("CLAUDE_CODE_OAUTH_TOKEN", "oauth")]);
+    assert_eq!(result.code, 1);
+    assert!(result.stdout.contains("No Anthropic API key"), "{}", result.stdout);
+    let result = h.run(None, &[("REVIEWER_AGENT", "builtin"), ("REVIEWER_PROVIDER", "openrouter")]);
     assert!(result.stdout.contains("No OpenRouter API key"), "{}", result.stdout);
-    assert!(h.calls("hermes").is_empty());
 }
 
 #[test]

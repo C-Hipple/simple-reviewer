@@ -1,7 +1,7 @@
 //! GitHub Actions entry point. Runs inside the target repository's CI on a pull request:
-//! reviews the PR head with Claude Code (or Hermes Agent on OpenRouter), posts inline comments
-//! plus one summary comment that is updated in place on every push, and fails the job when the
-//! review finds blocking problems, so a required status check keeps the PR from merging.
+//! reviews the PR head with Claude Code or with the built-in agent harness, posts inline
+//! comments plus one summary comment that is updated in place on every push, and fails the job
+//! when the review finds blocking problems, so a required status check keeps the PR from merging.
 //!
 //! Inputs arrive as REVIEWER_* environment variables set by action.yml.
 
@@ -13,12 +13,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
+use crate::builtin::{self, BuiltinOptions, Provider};
 use crate::claude::{self, AgentRun, Comment, PromptInput, Review, RunOptions};
 use crate::diff::{annotate_diff, index_diff};
 use crate::env::Env;
 use crate::git::{self, Checkout};
 use crate::github::{GitHubClient, GitHubError, NewReview, PullRequest};
-use crate::hermes::{self, HermesOptions};
 use crate::review::{BodyOptions, Gate, build_review_body, evaluate_gate, place_comments, stars};
 use crate::text::head;
 
@@ -29,29 +29,22 @@ const CREDENTIAL_VARS: [&str; 3] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKE
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Agent {
+    /// Claude Code, run as a CLI.
     Claude,
-    Hermes,
-}
-
-impl Agent {
-    /// How the reviewer is named in comments, annotations and logs.
-    pub fn name(self) -> &'static str {
-        match self {
-            Agent::Claude => "Claude Code",
-            Agent::Hermes => "Hermes",
-        }
-    }
+    /// The built-in agent harness (src/harness), calling the provider's API directly.
+    Builtin,
 }
 
 #[derive(Debug)]
 pub struct Inputs {
     pub agent: Agent,
+    /// Where the built-in agent's model runs (unused by Claude Code).
+    pub provider: Provider,
     pub token: String,
     pub repo: String,
     pub api_url: String,
     pub run_url: Option<String>,
     pub claude_bin: String,
-    pub hermes_bin: String,
     pub model: String,
     pub effort: String,
     pub max_budget_usd: Option<String>,
@@ -63,6 +56,19 @@ pub struct Inputs {
     pub checkout: bool,
     pub pr_number: Option<u64>,
     pub work_root: PathBuf,
+    /// Notes about the inputs (such as a deprecated value) to show as warnings.
+    pub warnings: Vec<String>,
+}
+
+impl Inputs {
+    /// How the reviewer is named in comments, annotations and logs: Claude Code, or the model
+    /// the built-in agent runs.
+    pub fn reviewer_name(&self) -> &str {
+        match self.agent {
+            Agent::Claude => "Claude Code",
+            Agent::Builtin => &self.model,
+        }
+    }
 }
 
 /// A variable's value, trimmed, or None when it is unset or blank.
@@ -103,10 +109,27 @@ pub fn read_inputs(env: &Env) -> Result<Inputs> {
     if !(1..=5).contains(&min_rating) {
         bail!("min-rating must be between 1 and 5");
     }
-    let agent = match var(env, "REVIEWER_AGENT").unwrap_or("claude").to_lowercase().as_str() {
+    let mut warnings = Vec::new();
+    let agent_input = var(env, "REVIEWER_AGENT").unwrap_or("claude").to_lowercase();
+    let agent = match agent_input.as_str() {
         "claude" => Agent::Claude,
-        "hermes" => Agent::Hermes,
-        other => bail!("agent must be claude or hermes, got \"{other}\""),
+        "builtin" => Agent::Builtin,
+        "hermes" => {
+            warnings.push(
+                "`agent: hermes` is deprecated: the built-in agent now runs OpenRouter models without Hermes. Use `agent: builtin` (with `provider: openrouter` unless the model is an OpenRouter slug)."
+                    .to_string(),
+            );
+            Agent::Builtin
+        }
+        other => bail!("agent must be claude or builtin, got \"{other}\""),
+    };
+    let model = var(env, "REVIEWER_MODEL");
+    let provider = match var(env, "REVIEWER_PROVIDER") {
+        Some(name) => Provider::parse(name)
+            .with_context(|| format!("provider must be anthropic or openrouter, got \"{}\"", name.to_lowercase()))?,
+        // Hermes always ran on OpenRouter.
+        None if agent_input == "hermes" => Provider::OpenRouter,
+        None => infer_provider(model, env),
     };
     let timeout_minutes = int(env, "REVIEWER_TIMEOUT_MINUTES", 20)?;
     let run_url = match (var(env, "GITHUB_SERVER_URL"), var(env, "GITHUB_RUN_ID")) {
@@ -115,17 +138,17 @@ pub fn read_inputs(env: &Env) -> Result<Inputs> {
     };
     let default_model = match agent {
         Agent::Claude => "claude-opus-5-5",
-        Agent::Hermes => hermes::DEFAULT_HERMES_MODEL,
+        Agent::Builtin => provider.default_model(),
     };
     Ok(Inputs {
         agent,
+        provider,
         token: token.to_string(),
         repo: repo.to_string(),
         api_url: var(env, "GITHUB_API_URL").unwrap_or("https://api.github.com").trim_end_matches('/').to_string(),
         run_url,
         claude_bin: var(env, "REVIEWER_CLAUDE_BIN").unwrap_or("claude").to_string(),
-        hermes_bin: var(env, "REVIEWER_HERMES_BIN").unwrap_or("hermes").to_string(),
-        model: var(env, "REVIEWER_MODEL").unwrap_or(default_model).to_string(),
+        model: model.unwrap_or(default_model).to_string(),
         effort: var(env, "REVIEWER_EFFORT").unwrap_or("high").to_string(),
         max_budget_usd: var(env, "REVIEWER_MAX_BUDGET_USD").map(str::to_string),
         timeout: Duration::from_secs(u64::try_from(timeout_minutes).unwrap_or(0).saturating_mul(60)),
@@ -139,7 +162,31 @@ pub fn read_inputs(env: &Env) -> Result<Inputs> {
             .and_then(|n| u64::try_from(n).ok())
             .filter(|&n| n > 0),
         work_root: var(env, "RUNNER_TEMP").map_or_else(std::env::temp_dir, PathBuf::from),
+        warnings,
     })
+}
+
+/// The built-in agent's provider when none is given: OpenRouter for an OpenRouter slug
+/// (`vendor/model`), the Claude API for any other model name, and otherwise whichever of the
+/// two has a key (the Claude API when both do).
+fn infer_provider(model: Option<&str>, env: &Env) -> Provider {
+    match model {
+        Some(model) if model.contains('/') => Provider::OpenRouter,
+        Some(_) => Provider::Anthropic,
+        None if var(env, "ANTHROPIC_API_KEY").is_none() && var(env, "OPENROUTER_API_KEY").is_some() => {
+            Provider::OpenRouter
+        }
+        None => Provider::Anthropic,
+    }
+}
+
+/// `max-budget-usd` as a number, for the built-in agent (Claude Code checks it itself).
+fn budget(value: Option<&str>) -> Result<Option<f64>> {
+    let Some(value) = value else { return Ok(None) };
+    match value.trim().trim_start_matches('$').parse::<f64>() {
+        Ok(budget) if budget.is_finite() && budget > 0.0 => Ok(Some(budget)),
+        _ => bail!("max-budget-usd must be a positive number of dollars, got \"{value}\""),
+    }
 }
 
 /// The PR this run is about: the `pr-number` input, or the pull_request event's.
@@ -302,7 +349,7 @@ fn create_dir(dir: &Path) -> Result<()> {
 
 fn review(inputs: &Inputs, env: &Env, gh: &GitHubClient, pr: &PullRequest, work_dir: &Path) -> Result<Option<Outcome>> {
     let repo = inputs.repo.as_str();
-    let name = inputs.agent.name();
+    let name = inputs.reviewer_name();
     let diff = gh.get_pull_diff(repo, pr.number)?;
     if diff.trim().is_empty() {
         return Ok(None);
@@ -334,11 +381,7 @@ fn review(inputs: &Inputs, env: &Env, gh: &GitHubClient, pr: &PullRequest, work_
 
     let mut diff_file = None;
     let mut add_dirs = Vec::new();
-    let too_large = match inputs.agent {
-        Agent::Hermes => annotated.len() > hermes::MAX_HERMES_INLINE_DIFF_BYTES,
-        Agent::Claude => annotated.chars().count() > MAX_INLINE_DIFF_CHARS,
-    };
-    if too_large {
+    if annotated.chars().count() > MAX_INLINE_DIFF_CHARS {
         let meta_dir = work_dir.join("meta");
         create_dir(&meta_dir)?;
         let file = meta_dir.join("pr.diff");
@@ -362,24 +405,19 @@ fn review(inputs: &Inputs, env: &Env, gh: &GitHubClient, pr: &PullRequest, work_
         has_checkout,
     });
     let run = match inputs.agent {
-        Agent::Hermes => {
-            if inputs.max_budget_usd.is_some() {
-                command(
-                    "warning",
-                    "`max-budget-usd` is not supported with Hermes and is ignored; `timeout-minutes` still applies.",
-                    &[],
-                );
-            }
-            let options = HermesOptions {
-                bin: inputs.hermes_bin.clone(),
-                cwd: repo_dir,
-                prompt,
-                model: Some(inputs.model.clone()),
+        Agent::Builtin => {
+            let options = BuiltinOptions {
+                provider: inputs.provider,
+                model: inputs.model.clone(),
                 effort: Some(inputs.effort.clone()),
+                cwd: repo_dir,
+                read_dirs: add_dirs,
+                prompt,
                 extra_instructions: inputs.instructions.clone(),
                 timeout: inputs.timeout,
+                max_budget_usd: budget(inputs.max_budget_usd.as_deref())?,
             };
-            hermes::run_hermes(&options, env)?
+            builtin::run_builtin(&options, env)?
         }
         Agent::Claude => {
             let options = RunOptions {
@@ -410,7 +448,7 @@ fn publish(
     gate: &Gate,
 ) -> Result<Option<String>> {
     let repo = inputs.repo.as_str();
-    let name = inputs.agent.name();
+    let name = inputs.reviewer_name();
     let sha = pr.head.sha.as_str();
     let status = gate_status(gate, inputs.blocking);
     let footer = summary_footer(name, sha, inputs.run_url.as_deref());
@@ -458,7 +496,10 @@ pub fn main() -> Result<u8> {
         }
     }
     let inputs = read_inputs(&env)?;
-    let name = inputs.agent.name();
+    for warning in &inputs.warnings {
+        command("warning", warning, &[]);
+    }
+    let name = inputs.reviewer_name();
     let Some(number) = find_pr_number(&inputs, &env)? else {
         command("notice", "Not a pull request event and no `pr-number` given; nothing to review.", &[]);
         return Ok(0);
@@ -558,19 +599,50 @@ mod tests {
     }
 
     #[test]
-    fn reads_inputs_for_hermes() {
+    fn reads_inputs_for_the_builtin_agent() {
         let vars = [
             BASE[0],
             BASE[1],
-            ("REVIEWER_AGENT", " Hermes "),
+            ("REVIEWER_AGENT", " Builtin "),
             ("REVIEWER_BLOCKING", "FALSE"),
             ("REVIEWER_PR_NUMBER", "12"),
         ];
         let inputs = read_inputs(&env(&vars)).unwrap();
-        assert_eq!(inputs.agent, Agent::Hermes);
-        assert_eq!(inputs.model, hermes::DEFAULT_HERMES_MODEL);
+        assert_eq!(inputs.agent, Agent::Builtin);
+        assert_eq!(inputs.provider, Provider::Anthropic);
+        assert_eq!(inputs.model, "claude-opus-5-5");
+        assert_eq!(inputs.reviewer_name(), "claude-opus-5-5");
         assert!(!inputs.blocking);
         assert_eq!(inputs.pr_number, Some(12));
+        assert!(inputs.warnings.is_empty());
+    }
+
+    #[test]
+    fn infers_the_provider_from_the_model_or_the_keys() {
+        let provider = |extra: &[(&str, &str)]| {
+            let mut vars = vec![BASE[0], BASE[1], ("REVIEWER_AGENT", "builtin")];
+            vars.extend_from_slice(extra);
+            let inputs = read_inputs(&env(&vars)).unwrap();
+            (inputs.provider, inputs.model)
+        };
+        let openrouter = |model: &str| (Provider::OpenRouter, model.to_string());
+        let anthropic = |model: &str| (Provider::Anthropic, model.to_string());
+        assert_eq!(provider(&[("REVIEWER_MODEL", "openai/gpt-5.5")]), openrouter("openai/gpt-5.5"));
+        assert_eq!(provider(&[("REVIEWER_MODEL", "claude-sonnet-5-5")]), anthropic("claude-sonnet-5-5"));
+        assert_eq!(provider(&[("OPENROUTER_API_KEY", "k")]), openrouter("anthropic/claude-opus-5.5"));
+        assert_eq!(provider(&[("OPENROUTER_API_KEY", "k"), ("ANTHROPIC_API_KEY", "k")]), anthropic("claude-opus-5-5"));
+        assert_eq!(
+            provider(&[("REVIEWER_PROVIDER", "OpenRouter"), ("REVIEWER_MODEL", "some-model")]),
+            openrouter("some-model")
+        );
+    }
+
+    #[test]
+    fn treats_hermes_as_the_builtin_agent_on_openrouter() {
+        let inputs = read_inputs(&env(&[BASE[0], BASE[1], ("REVIEWER_AGENT", "hermes")])).unwrap();
+        assert_eq!((inputs.agent, inputs.provider), (Agent::Builtin, Provider::OpenRouter));
+        assert_eq!(inputs.model, "anthropic/claude-opus-5.5");
+        assert!(inputs.warnings[0].contains("`agent: hermes` is deprecated"));
     }
 
     #[test]
@@ -578,8 +650,18 @@ mod tests {
         let error = |extra: (&str, &str)| read_inputs(&env(&[BASE[0], BASE[1], extra])).unwrap_err().to_string();
         assert_eq!(error(("REVIEWER_MIN_RATING", "6")), "min-rating must be between 1 and 5");
         assert_eq!(error(("REVIEWER_MIN_RATING", "four")), "REVIEWER_MIN_RATING must be an integer, got \"four\"");
-        assert_eq!(error(("REVIEWER_AGENT", "gpt")), "agent must be claude or hermes, got \"gpt\"");
+        assert_eq!(error(("REVIEWER_AGENT", "gpt")), "agent must be claude or builtin, got \"gpt\"");
+        assert_eq!(error(("REVIEWER_PROVIDER", "OpenAI")), "provider must be anthropic or openrouter, got \"openai\"");
         assert!(read_inputs(&env(&[BASE[1]])).unwrap_err().to_string().starts_with("No GitHub token"));
+    }
+
+    #[test]
+    fn parses_the_budget() {
+        assert_eq!(budget(None).unwrap(), None);
+        assert_eq!(budget(Some(" $2.50 ")).unwrap(), Some(2.5));
+        for bad in ["0", "-1", "lots", "NaN"] {
+            assert!(budget(Some(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

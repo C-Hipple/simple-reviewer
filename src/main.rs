@@ -1,14 +1,16 @@
-//! simple-reviewer: the GitHub Action that reviews a pull request with Claude Code (or Hermes
-//! Agent on OpenRouter), posts inline comments and a summary, and fails the job on blocking
-//! findings. action.yml runs this binary with the inputs as REVIEWER_* environment variables.
+//! simple-reviewer: the GitHub Action that reviews a pull request with Claude Code or with the
+//! built-in agent harness (which calls a model's API directly), posts inline comments and a
+//! summary, and fails the job on blocking findings. action.yml runs this binary with the inputs
+//! as REVIEWER_* environment variables.
 
 mod action;
+mod builtin;
 mod claude;
 mod diff;
 mod env;
 mod git;
 mod github;
-mod hermes;
+mod harness;
 mod process;
 mod review;
 mod text;
