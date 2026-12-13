@@ -1,11 +1,12 @@
 # simple-reviewer
 
-Reviews pull requests with Claude Code, or with [Hermes Agent](https://github.com/NousResearch/hermes-agent) and any model on [OpenRouter](https://openrouter.ai). It posts inline comments and a summary with a rating out of 5. When the review finds blocking problems, it fails a CI check, so a required check keeps the PR from merging (the same flow as Greptile or CodeRabbit).
+Reviews pull requests with Claude Code, or with its own built-in agent harness, which calls the Claude API or any model on [OpenRouter](https://openrouter.ai) directly. It posts inline comments and a summary with a rating out of 5. When the review finds blocking problems, it fails a CI check, so a required check keeps the PR from merging (the same flow as Greptile or CodeRabbit).
 
 It runs inside the target repository's own CI as a GitHub Action. There is no server to host.
 
 ```
 pull_request ──▶ Actions job ──▶ checkout of PR head ──▶ claude -p (read-only)
+                                                          or the built-in agent (API + read-only tools)
                                                               │
    PR ◀── inline comments + one summary comment (★ rating) ◀──┤
    check ◀── ✅ pass  /  ❌ fail on critical/major findings or a low rating
@@ -44,24 +45,39 @@ jobs:
 
 **3. Make it block merges.** Open a PR so the check runs once. Then go to *Settings → Rules → Rulesets* (or *Branches → Branch protection*), require status checks to pass, and add **Claude Code review**.
 
-### Reviewing with OpenRouter (Hermes Agent)
+### The built-in agent
 
-Set `agent: hermes` to review with [Hermes Agent](https://github.com/NousResearch/hermes-agent) instead of Claude Code. Hermes calls the model through OpenRouter, so any model OpenRouter serves can do the review. The action installs Hermes from PyPI (and Python 3.13 if the runner has no Python 3.11–3.14).
+Set `agent: builtin` to review without Claude Code. The action then runs its own agent harness: it calls the model's API directly, gives the model three read-only tools of its own (`Read`, `Grep` and `Glob`, confined to the checkout), and takes the review from a `submit_review` tool whose input is the review. Claude Code stays the default; the built-in agent is for specialized reviews you want full control over (the prompt, the tools, the loop, the model and provider).
 
-1. Add an OpenRouter API key as the secret `OPENROUTER_API_KEY`.
-2. Optionally, add repository **variables** (*Settings → Secrets and variables → Actions → Variables*) to pick the agent and model without editing the workflow: `REVIEWER_AGENT` (`claude` or `hermes`) and `REVIEWER_MODEL` (an OpenRouter slug such as `anthropic/claude-opus-5.5`, `openai/gpt-5.5` or `google/gemini-3.6-flash` for Hermes; a Claude model for Claude Code).
-3. Pass them to the action:
+It runs on one of two providers:
+
+- **The Claude API** (`provider: anthropic`): add an API key from the Claude Console as the secret `ANTHROPIC_API_KEY`. A `claude setup-token` OAuth token only works with Claude Code. The default model is `claude-opus-5-5`.
+- **OpenRouter** (`provider: openrouter`): add an OpenRouter key as the secret `OPENROUTER_API_KEY`. Any OpenRouter model that supports tool calling works; the default is `anthropic/claude-opus-5.5`.
+
+You rarely need to set `provider`: an OpenRouter slug (`vendor/model`) means OpenRouter, any other model name means the Claude API, and with no model the provider is whichever key you passed. To pick the agent and model without editing the workflow, add repository **variables** (*Settings → Secrets and variables → Actions → Variables*) `REVIEWER_AGENT` (`claude` or `builtin`) and `REVIEWER_MODEL`, and pass them in:
 
 ```yaml
       - uses: C-Hipple/simple-reviewer@main
         with:
           agent: ${{ vars.REVIEWER_AGENT || 'claude' }}
           model: ${{ vars.REVIEWER_MODEL }}   # empty = the agent's default
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
           claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 ```
 
-Everything else works the same: inline comments, the summary, the gate and the outputs. Comments and the summary are titled "Hermes" instead of "Claude Code". With Hermes, `effort` is passed on as the reasoning effort where OpenRouter supports it for the model, and `max-budget-usd` is ignored (use `timeout-minutes` and an OpenRouter credit limit on the key instead). The job's check name comes from your workflow, so a required check keeps working when you switch agents.
+Everything else works the same: inline comments, the summary, the gate and the outputs. Comments and the summary are titled with the model's name instead of "Claude Code". The job's check name comes from your workflow, so a required check keeps working when you switch agents.
+
+How it runs:
+
+- **Effort** is sent as the Claude API's `output_config.effort` (with adaptive thinking) or as OpenRouter's `reasoning.effort`.
+- **Limits**: `timeout-minutes` ends the review. After 60 model turns, or once the cost reaches `max-budget-usd`, the model is told to submit what it has, and gets two more turns to do so.
+- **Cost** (`cost-usd`): OpenRouter reports it. For the Claude API it is estimated from list prices and the token counts, including cache reads and writes; it is left out for models without a known price.
+- **Caching and retries**: the conversation is only ever appended to, and the prompt cache is on (for Claude models on OpenRouter too), so each turn re-reads earlier turns from the cache. Rate limits, overloads, server errors and dropped connections are retried with backoff.
+- **Refusals**: on Claude models that support it, a request that Anthropic's safety classifiers decline is re-run on the fallback model Anthropic recommends (`fallbacks: "default"`), so a false positive on security-sensitive code doesn't fail the review.
+- **Proxies**: set `ANTHROPIC_BASE_URL` or `OPENROUTER_BASE_URL` in the job's `env` to send requests through a gateway.
+
+`agent: hermes` from earlier versions still works. It now means the built-in agent on OpenRouter and logs a deprecation warning; Hermes itself is no longer installed.
 
 ### What happens on each PR
 
@@ -74,22 +90,22 @@ Everything else works the same: inline comments, the summary, the gate and the o
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `agent` | `claude` | `claude` (Claude Code) or `hermes` (Hermes Agent on OpenRouter) |
-| `claude-code-oauth-token` / `anthropic-api-key` | | Claude credential for `agent: claude` (one is needed unless the runner is already logged in) |
-| `openrouter-api-key` | | OpenRouter key, needed for `agent: hermes` |
+| `agent` | `claude` | `claude` (Claude Code) or `builtin` (the built-in agent) |
+| `provider` | inferred | Where the built-in agent's model runs: `anthropic` or `openrouter` (see [The built-in agent](#the-built-in-agent)) |
+| `claude-code-oauth-token` / `anthropic-api-key` | | Claude credential for `agent: claude` (one is needed unless the runner is already logged in). The built-in agent needs `anthropic-api-key` for `provider: anthropic` |
+| `openrouter-api-key` | | OpenRouter key, needed for the built-in agent with `provider: openrouter` |
 | `github-token` | `github.token` | Needs `pull-requests: write` and `contents: read` |
 | `min-rating` | `4` | Lowest rating that passes |
 | `blocking` | `true` | `false` turns failures into warnings |
-| `model` | `claude-opus-5-5` (claude), `anthropic/claude-opus-5.5` (hermes) | A Claude model name, or an OpenRouter model slug for Hermes |
+| `model` | `claude-opus-5-5` (`anthropic/claude-opus-5.5` on OpenRouter) | A Claude model name, or an OpenRouter model slug for the built-in agent |
 | `effort` | `high` | `low` … `max` |
-| `max-budget-usd` | | Spending cap per review (Claude Code only) |
+| `max-budget-usd` | | Spending cap per review. The built-in agent asks the model to wrap up once the cost reaches it |
 | `timeout-minutes` | `20` | Kill a review that runs longer |
 | `instructions` | | Extra guidance added to the reviewer prompt |
 | `review-drafts` | `false` | Also review draft PRs |
 | `checkout` | `true` | `false` reviews from the diff alone |
 | `pr-number` | | PR to review on non-`pull_request` triggers such as `workflow_dispatch` |
 | `claude-version` | `latest` | Claude Code version to install if the runner has none. Any other value always installs that version |
-| `hermes-version` | `latest` | Hermes Agent version to install from PyPI if the runner has none. Any other value always installs that version |
 
 Outputs: `rating`, `verdict`, `passed`, `cost-usd`, `summary-url`.
 
@@ -132,8 +148,9 @@ The PR is untrusted input, and Claude reads it under your Claude credential. The
 - Claude Code runs in `--restricted` mode with only the `Read`, `Grep` and `Glob` tools. It has no shell, no network tools, no MCP servers, and no edits. User, project and local settings are ignored, so a PR can't add hooks through `.claude/settings.json`. File access is limited to the checkout.
 - The checkout uses no global git config, filters, hooks or LFS. Symlinks are checked out as plain files, so a PR can't point Claude at files outside the repository.
 - GitHub credentials, Actions runtime tokens and action inputs (`GITHUB_*`, `ACTIONS_*`, `INPUT_*`, `REVIEWER_*` variables) are not passed to Claude.
-- With `agent: hermes`, Hermes gets only its `file` toolset (read, search, write, patch: no terminal, web, browser or code execution), a fresh throwaway home (no user config, memory, skills, plugins or MCP servers), and `--ignore-rules`, so `AGENTS.md` and similar files in the PR aren't loaded as instructions. Writes are confined to the checkout, which is deleted after the run. Hermes's file tools can **read** outside the checkout (it does block reading process environments under `/proc`), so don't run `actions/checkout` with persisted credentials earlier in the same job. Anthropic credentials are not passed to Hermes.
+- With `agent: builtin`, the model's only tools are the action's own `Read`, `Grep` and `Glob`. They read and never write, and every path is resolved (through `..` and symlinks) and refused unless it lands inside the checkout (or the action's file holding a diff too large to inline). Nothing runs code, and no files from the PR (such as `CLAUDE.md` or `AGENTS.md`) are loaded as instructions. Only the selected provider's key leaves the runner, in the request to that provider.
 - The GitHub token and the Claude/OpenRouter keys are redacted from anything the reviewer writes before it is posted.
+- The built-in agent's job log shows each tool call it makes, with the arguments escaped so that text from the PR can't inject workflow commands.
 - Prompt injection is still possible: a PR can contain text meant to talk the reviewer into approving. The prompt tells Claude to treat PR content as data and flag such attempts.
 - On a public repository, every PR that can run the workflow starts a review billed to your Claude credential.
 
@@ -146,11 +163,13 @@ Use `@main` to follow along, or pin a release tag such as `C-Hipple/simple-revie
 ## Development
 
 ```sh
-cargo test                        # unit tests, and end-to-end tests of the binary (fake GitHub API, fake claude and hermes CLIs, real git)
+cargo test                        # unit tests, and end-to-end tests of the binary (fake GitHub API, fake claude CLI, fake Claude and OpenRouter APIs, real git)
 cargo clippy --all-targets
 cargo fmt
 ```
 
 **Releasing.** A PR that changes `src/` or `Cargo.*` must also bump `version` in `Cargo.toml` (CI checks this). When it merges, the Release workflow builds the binaries and publishes release `v<version>` with them. If a change lands without a bump, that workflow fails, and the action builds from source until the next bump. Releases carry build provenance: `gh attestation verify simple-reviewer-<target>.tar.gz -R C-Hipple/simple-reviewer`.
 
-Code layout: `action.yml` + `scripts/install.sh` (fetches or builds the binary), `src/action.rs` (the entry point), `src/claude.rs` (prompt, schema, Claude Code invocation and output parsing), `src/hermes.rs` (Hermes Agent invocation and output parsing), `src/diff.rs` (diff parsing and line numbering), `src/review.rs` (comment placement, merge gate, review text), `src/github.rs` (REST calls), `src/git.rs` (sandboxed checkout), `src/process.rs` (running a CLI with a timeout).
+Code layout: `action.yml` + `scripts/install.sh` (fetches or builds the binary), `src/action.rs` (the entry point), `src/claude.rs` (prompt, schema, Claude Code invocation and output parsing), `src/builtin.rs` (the review on the built-in agent harness), `src/harness/` (the agent harness: the tool loop in `mod.rs`, the Claude API and OpenRouter clients, the built-in tools), `src/diff.rs` (diff parsing and line numbering), `src/review.rs` (comment placement, merge gate, review text), `src/github.rs` (REST calls), `src/git.rs` (sandboxed checkout), `src/process.rs` (running a CLI with a timeout).
+
+The harness is general: a task is a system prompt, a prompt, a set of tools (anything that implements `harness::tools::Tool`) and optionally a finish tool whose validated input is the task's result. To build another specialized reviewer, give it its own prompt, tools and finish schema, the way `src/builtin.rs` does for the review.

@@ -2,14 +2,15 @@
 name = "simple-reviewer"
 # Bump this with any change under src/ or to Cargo.*: merging to main then publishes release
 # v<version> with prebuilt binaries, which action.yml downloads (see scripts/install.sh).
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
-description = "GitHub Action that reviews pull requests with Claude Code or Hermes Agent and gates merges on the result"
+description = "GitHub Action that reviews pull requests with Claude Code or its own agent harness and gates merges on the result"
 repository = "https://github.com/C-Hipple/simple-reviewer"
 
 [dependencies]
 anyhow = "1.0.100"
+globset = { version = "0.4.22", default-features = false }
 regex-lite = "0.1.9"
 serde = { version = "1.0.228", features = ["derive"] }
 # preserve_order keeps the review schema's keys in the order they are written.
