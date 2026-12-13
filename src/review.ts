@@ -1,6 +1,6 @@
 import { SEVERITIES, type ClaudeComment, type ClaudeReview, type Severity } from './claude.ts';
 import type { DiffIndex } from './diff.ts';
-import type { ReviewComment, ReviewEvent } from './github.ts';
+import type { ReviewComment } from './github.ts';
 
 /** GitHub caps bodies at 65536 characters; leave headroom for the footer. */
 const MAX_BODY_CHARS = 60_000;
@@ -74,23 +74,6 @@ export function placeComments(
   return { inline, unplaced };
 }
 
-export interface Decision {
-  event: ReviewEvent;
-  /** Why an "approve" verdict was not turned into an approval, if it wasn't. */
-  heldBack?: string;
-}
-
-export function decideEvent(review: ClaudeReview, options: { autoApprove: boolean; approveMinRating: number }): Decision {
-  if (review.verdict !== 'approve') return { event: 'COMMENT' };
-  const blocking = review.comments.filter((c) => c.severity === 'critical' || c.severity === 'major').length;
-  if (blocking > 0) return { event: 'COMMENT', heldBack: `${blocking} critical/major comment(s)` };
-  if (review.rating < options.approveMinRating) {
-    return { event: 'COMMENT', heldBack: `rating is below the auto-approve threshold of ${options.approveMinRating}` };
-  }
-  if (!options.autoApprove) return { event: 'COMMENT', heldBack: 'auto-approve is turned off' };
-  return { event: 'APPROVE' };
-}
-
 export interface Gate {
   passed: boolean;
   /** Why the gate failed; empty when it passed. */
@@ -109,16 +92,9 @@ export function evaluateGate(review: ClaudeReview, minRating: number): Gate {
 
 export function buildReviewBody(
   review: ClaudeReview,
-  options: { decision: Decision; unplaced: ClaudeComment[]; headSha: string; status?: string; footer?: string },
+  options: { status: string; unplaced: ClaudeComment[]; footer: string },
 ): string {
-  const { decision, unplaced } = options;
-  let status: string;
-  if (options.status) status = options.status;
-  else if (decision.event === 'APPROVE') status = '✅ **Approved**: looks good to merge.';
-  else if (review.verdict === 'approve') status = `👍 **Looks good**, but not auto-approved (${decision.heldBack}).`;
-  else if (review.verdict === 'request_changes') status = '🛑 **Needs changes** before merging.';
-  else status = '💬 **Changes suggested.**';
-
+  const { status, unplaced } = options;
   const parts = [`### Claude Code review: ${stars(review.rating)} (${review.rating}/5)`, status];
   if (review.summary.trim()) parts.push(review.summary.trim());
 
@@ -132,6 +108,5 @@ export function buildReviewBody(
     );
   }
 
-  const footer = options.footer ?? `<sub>Automated review of ${options.headSha.slice(0, 7)} by Claude Code. Comment \`/review\` to run it again.</sub>`;
-  return `${truncate(parts.join('\n\n'), MAX_BODY_CHARS)}\n\n${footer}`;
+  return `${truncate(parts.join('\n\n'), MAX_BODY_CHARS)}\n\n${options.footer}`;
 }

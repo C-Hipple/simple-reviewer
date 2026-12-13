@@ -1,7 +1,0 @@
-.git
-node_modules
-.env
-*.pem
-test
-fly.toml
-Dockerfile

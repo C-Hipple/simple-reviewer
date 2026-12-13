@@ -254,7 +254,6 @@ async function review(inputs: ActionInputs, gh: GitHubClient, pr: PullRequest, w
 async function publish(inputs: ActionInputs, gh: GitHubClient, pr: PullRequest, result: ClaudeReview, diff: string, gate: Gate) {
   const { repo } = inputs;
   const sha = pr.head.sha;
-  const decision = { event: 'COMMENT' as const };
   const status = gateStatus(gate, inputs.blocking);
   const footer = summaryFooter(sha, inputs.runUrl);
   let { inline, unplaced } = placeComments(result.comments, indexDiff(diff));
@@ -275,7 +274,7 @@ async function publish(inputs: ActionInputs, gh: GitHubClient, pr: PullRequest, 
     }
   }
 
-  const body = buildReviewBody(result, { decision, unplaced, headSha: sha, status, footer });
+  const body = buildReviewBody(result, { status, unplaced, footer });
   await writeStepSummary(body);
   return tryUpsertSummary(gh, repo, pr.number, body);
 }

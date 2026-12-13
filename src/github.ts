@@ -1,5 +1,3 @@
-import { sign } from 'node:crypto';
-
 export class GitHubError extends Error {
   readonly status: number;
   readonly body: string;
@@ -8,15 +6,6 @@ export class GitHubError extends Error {
     this.status = status;
     this.body = body;
   }
-}
-
-/** A JWT that authenticates as the GitHub App itself (valid ~10 minutes). */
-export function createAppJwt(appId: string, privateKey: string, nowSeconds = Math.floor(Date.now() / 1000)): string {
-  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
-  // Backdate iat to tolerate clock drift; GitHub rejects exp more than 10 minutes out.
-  const unsigned = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({ iat: nowSeconds - 60, exp: nowSeconds + 540, iss: appId })}`;
-  const signature = sign('sha256', Buffer.from(unsigned), privateKey).toString('base64url');
-  return `${unsigned}.${signature}`;
 }
 
 export interface PullRequest {
@@ -49,12 +38,6 @@ interface PullFile {
   patch?: string;
 }
 
-interface Review {
-  id: number;
-  state: string;
-  user: { login: string } | null;
-}
-
 export interface IssueComment {
   id: number;
   body?: string;
@@ -66,13 +49,12 @@ interface RequestOptions {
   body?: unknown;
   accept?: string;
   token: string;
-  scheme?: 'token' | 'Bearer';
 }
 
 async function githubRequest(apiUrl: string, method: string, path: string, options: RequestOptions): Promise<Response> {
   const headers: Record<string, string> = {
     accept: options.accept ?? 'application/vnd.github+json',
-    authorization: `${options.scheme ?? 'token'} ${options.token}`,
+    authorization: `token ${options.token}`,
     'user-agent': 'simple-reviewer',
     'x-github-api-version': '2022-11-28',
   };
@@ -84,57 +66,6 @@ async function githubRequest(apiUrl: string, method: string, path: string, optio
   const response = await fetch(`${apiUrl}${path}`, { method, headers, body });
   if (!response.ok) throw new GitHubError(method, path, response.status, await response.text());
   return response;
-}
-
-export class GitHubApp {
-  readonly #apiUrl: string;
-  readonly #appId: string;
-  readonly #privateKey: string;
-  readonly #tokens = new Map<number, { token: string; expiresAt: number }>();
-  #slug: string | undefined;
-
-  constructor(apiUrl: string, appId: string, privateKey: string) {
-    this.#apiUrl = apiUrl;
-    this.#appId = appId;
-    this.#privateKey = privateKey;
-  }
-
-  async #json<T>(method: string, path: string, options: RequestOptions): Promise<T> {
-    const response = await githubRequest(this.#apiUrl, method, path, options);
-    return (await response.json()) as T;
-  }
-
-  /** The app's slug; its bot user is `${slug}[bot]`. */
-  async slug(): Promise<string> {
-    if (!this.#slug) {
-      const jwt = createAppJwt(this.#appId, this.#privateKey);
-      const app = await this.#json<{ slug: string }>('GET', '/app', { token: jwt, scheme: 'Bearer' });
-      this.#slug = app.slug;
-    }
-    return this.#slug;
-  }
-
-  async botLogin(): Promise<string> {
-    return `${await this.slug()}[bot]`;
-  }
-
-  /** Installation access token, cached until five minutes before it expires. */
-  async installationToken(installationId: number): Promise<string> {
-    const cached = this.#tokens.get(installationId);
-    if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached.token;
-    const jwt = createAppJwt(this.#appId, this.#privateKey);
-    const result = await this.#json<{ token: string; expires_at: string }>(
-      'POST',
-      `/app/installations/${installationId}/access_tokens`,
-      { token: jwt, scheme: 'Bearer' },
-    );
-    this.#tokens.set(installationId, { token: result.token, expiresAt: Date.parse(result.expires_at) });
-    return result.token;
-  }
-
-  forInstallation(installationId: number): InstallationClient {
-    return new GitHubClient(this.#apiUrl, () => this.installationToken(installationId));
-  }
 }
 
 /** REST calls against one repository's pull requests, authenticated by any token source. */
@@ -196,23 +127,6 @@ export class GitHubClient {
     return this.#json('POST', `/repos/${repo}/pulls/${number}/reviews`, review);
   }
 
-  async listReviews(repo: string, number: number): Promise<Review[]> {
-    const reviews: Review[] = [];
-    for (let page = 1; page <= 10; page++) {
-      const batch = await this.#json<Review[]>('GET', `/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`);
-      reviews.push(...batch);
-      if (batch.length < 100) break;
-    }
-    return reviews;
-  }
-
-  dismissReview(repo: string, number: number, reviewId: number, message: string): Promise<unknown> {
-    return this.#json('PUT', `/repos/${repo}/pulls/${number}/reviews/${reviewId}/dismissals`, {
-      message,
-      event: 'DISMISS',
-    });
-  }
-
   async listIssueComments(repo: string, number: number): Promise<IssueComment[]> {
     const comments: IssueComment[] = [];
     for (let page = 1; page <= 30; page++) {
@@ -231,6 +145,3 @@ export class GitHubClient {
     return this.#json('PATCH', `/repos/${repo}/issues/comments/${id}`, { body });
   }
 }
-
-/** A client acting as one installation of the GitHub App. */
-export type InstallationClient = GitHubClient;

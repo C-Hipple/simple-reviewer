@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { ClaudeComment, ClaudeReview } from '../src/claude.ts';
 import { indexDiff } from '../src/diff.ts';
-import { buildReviewBody, decideEvent, evaluateGate, placeComments, stars } from '../src/review.ts';
+import { buildReviewBody, evaluateGate, placeComments, stars } from '../src/review.ts';
 
 const DIFF = `diff --git a/a.ts b/a.ts
 --- a/a.ts
@@ -79,47 +79,19 @@ describe('placeComments', () => {
   });
 });
 
-describe('decideEvent', () => {
-  const options = { autoApprove: true, approveMinRating: 4 };
-
-  it('approves a clean, highly rated PR', () => {
-    assert.deepEqual(decideEvent(review({}), options), { event: 'APPROVE' });
-  });
-
-  it('only comments when the verdict is not approve', () => {
-    assert.equal(decideEvent(review({ verdict: 'request_changes', rating: 2 }), options).event, 'COMMENT');
-    assert.equal(decideEvent(review({ verdict: 'comment', rating: 3 }), options).event, 'COMMENT');
-  });
-
-  it('holds back approval with blocking comments, a low rating, or auto-approve off', () => {
-    assert.match(decideEvent(review({ comments: [comment({ severity: 'major' })] }), options).heldBack!, /critical\/major/);
-    assert.match(decideEvent(review({ rating: 4 }), { ...options, approveMinRating: 5 }).heldBack!, /threshold of 5/);
-    assert.match(decideEvent(review({}), { ...options, autoApprove: false }).heldBack!, /turned off/);
-  });
-});
-
 describe('buildReviewBody', () => {
-  it('shows the rating, status, summary and unplaced comments', () => {
+  it('shows the rating, status, summary, unplaced comments and footer', () => {
     const body = buildReviewBody(review({ rating: 3, verdict: 'comment' }), {
-      decision: { event: 'COMMENT' },
+      status: '❌ **Blocking**',
       unplaced: [comment({ line: 40, severity: 'major', body: 'Outside the diff.' })],
-      headSha: 'abcdef1234567',
+      footer: '<sub>abcdef1</sub>',
     });
     assert.match(body, /★★★☆☆ \(3\/5\)/);
-    assert.match(body, /Changes suggested/);
+    assert.match(body, /Blocking/);
     assert.match(body, /Adds a thing\./);
     assert.match(body, /1 comment\(s\) on lines outside the diff/);
     assert.match(body, /`a\.ts` line 40/);
     assert.match(body, /abcdef1/);
-  });
-
-  it('says when an approve verdict was held back', () => {
-    const body = buildReviewBody(review({}), {
-      decision: { event: 'COMMENT', heldBack: 'auto-approve is turned off' },
-      unplaced: [],
-      headSha: 'abcdef1',
-    });
-    assert.match(body, /Looks good.*auto-approve is turned off/);
   });
 
   it('renders stars', () => {
