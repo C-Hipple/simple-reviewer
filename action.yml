@@ -1,4 +1,4 @@
-name: Claude Code PR review
+name: simple-review
 description: >-
   Reviews a pull request with Claude Code (or a built-in agent that calls the Claude API or OpenRouter directly), posts inline
   comments and a summary with a 1-5 rating, and fails the job when it finds blocking issues so a required check can stop the merge.

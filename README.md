@@ -19,22 +19,22 @@ pull_request ──▶ Actions job ──▶ checkout of PR head ──▶ claud
 - `CLAUDE_CODE_OAUTH_TOKEN`: run `claude setup-token` locally. Reviews are billed to your Claude subscription.
 - `ANTHROPIC_API_KEY`: an API key from the Claude Console.
 
-**2. Add the workflow.** Copy [`examples/claude-review.yml`](examples/claude-review.yml) to `.github/workflows/claude-review.yml` in the target repository:
+**2. Add the workflow.** Copy [`examples/simple-review.yml`](examples/simple-review.yml) to `.github/workflows/simple-review.yml` in the target repository:
 
 ```yaml
-name: Claude Code review
+name: simple-review
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 concurrency:
-  group: claude-review-${{ github.event.pull_request.number }}
+  group: simple-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 permissions:
   contents: read
   pull-requests: write
 jobs:
   review:
-    name: Claude Code review
+    name: simple-review
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -43,7 +43,7 @@ jobs:
           claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 ```
 
-**3. Make it block merges.** Open a PR so the check runs once. Then go to *Settings → Rules → Rulesets* (or *Branches → Branch protection*), require status checks to pass, and add **Claude Code review**.
+**3. Make it block merges.** Open a PR so the check runs once. Then go to *Settings → Rules → Rulesets* (or *Branches → Branch protection*), require status checks to pass, and add **simple-review**.
 
 ### The built-in agent
 
