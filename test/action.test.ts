@@ -14,6 +14,7 @@ import { after, before, beforeEach, describe, it } from 'node:test';
 const TOKEN = 'ghs_actions_token';
 const ROOT = join(import.meta.dirname, '..');
 const FAKE_CLAUDE = join(import.meta.dirname, 'fixtures', 'fake-claude.mjs');
+const FAKE_HERMES = join(import.meta.dirname, 'fixtures', 'fake-hermes.mjs');
 
 interface Recorded {
   method: string;
@@ -42,6 +43,7 @@ describe('GitHub Action', () => {
   let requests: Recorded[];
   let work: string;
   let claudeLog: string;
+  let hermesLog: string;
   let headSha: string;
   let repoDir: string;
   let draft: boolean;
@@ -108,6 +110,8 @@ describe('GitHub Action', () => {
     work = mkdtempSync(join(tmpdir(), 'action-work-'));
     claudeLog = join(work, 'claude.log');
     writeFileSync(claudeLog, '');
+    hermesLog = join(work, 'hermes.log');
+    writeFileSync(hermesLog, '');
   });
 
   function runAction(review: object | undefined, extraEnv: Record<string, string> = {}) {
@@ -133,9 +137,11 @@ describe('GitHub Action', () => {
       RUNNER_TEMP: work,
       REVIEWER_GITHUB_TOKEN: TOKEN,
       REVIEWER_CLAUDE_BIN: FAKE_CLAUDE,
+      REVIEWER_HERMES_BIN: FAKE_HERMES,
       ANTHROPIC_API_KEY: 'sk-test',
       CLAUDE_CODE_OAUTH_TOKEN: '',
       FAKE_CLAUDE_LOG: claudeLog,
+      FAKE_HERMES_LOG: hermesLog,
       ...(review ? { FAKE_CLAUDE_OUTPUT: JSON.stringify(review) } : {}),
       ...extraEnv,
     };
@@ -151,11 +157,13 @@ describe('GitHub Action', () => {
     });
   }
 
-  const claudeCalls = () =>
-    readFileSync(claudeLog, 'utf8')
+  const readLog = (file: string) =>
+    readFileSync(file, 'utf8')
       .split('\n')
       .filter(Boolean)
       .map((line) => JSON.parse(line));
+  const claudeCalls = () => readLog(claudeLog);
+  const hermesCalls = () => readLog(hermesLog);
   const posted = (method: string, prefix: string) => requests.filter((r) => r.method === method && r.path.startsWith(prefix));
 
   it('passes a good PR, posts inline comments and a summary comment', async () => {
@@ -248,5 +256,66 @@ describe('GitHub Action', () => {
     assert.match(result.stdout, /::error::Claude Code review failed: .*simulated failure/);
     const [summary] = posted('POST', '/repos/o/r/issues/7/comments');
     assert.match(summary!.body.body, /could not run/);
+  });
+
+  describe('with agent hermes', () => {
+    const hermesEnv = (answer: string, extra: Record<string, string> = {}) => ({
+      REVIEWER_AGENT: 'hermes',
+      OPENROUTER_API_KEY: 'sk-or-test-key',
+      FAKE_HERMES_OUTPUT: answer,
+      ...extra,
+    });
+
+    it('reviews with Hermes on OpenRouter and posts as Hermes', async () => {
+      const review = {
+        rating: 2,
+        verdict: 'request_changes',
+        summary: 'Leaks the token ghs_actions_token.',
+        comments: [{ path: 'hello.txt', line: 2, side: 'RIGHT', severity: 'major', body: 'This breaks parsing.' }],
+      };
+      const result = await runAction(undefined, hermesEnv('Here is my review:\n```json\n' + JSON.stringify(review) + '\n```'));
+      assert.equal(result.code, 1, result.stdout);
+      assert.equal(claudeCalls().length, 0, 'Claude Code is not run');
+
+      const [call] = hermesCalls();
+      assert.equal(call.checkedOut, true);
+      assert.equal(call.sawGithubEnv, false, 'GITHUB_* variables are not passed to Hermes');
+      assert.equal(call.sawAnthropicKey, false, 'Anthropic credentials are not passed to Hermes');
+      assert.equal(call.env.OPENROUTER_API_KEY, 'sk-or-test-key');
+      assert.equal(call.env.HERMES_WRITE_SAFE_ROOT, call.cwd, 'writes are confined to the checkout');
+      assert.equal(call.env.HERMES_HOME, call.env.HOME);
+      assert.equal(call.args[call.args.indexOf('-m') + 1], 'anthropic/claude-opus-5.5');
+      assert.equal(call.args[call.args.indexOf('-t') + 1], 'file');
+
+      assert.match(result.stdout, /::error title=Hermes%3A major,file=hello.txt,line=2::This breaks parsing\./);
+      const [summary] = posted('POST', '/repos/o/r/issues/7/comments');
+      assert.match(summary!.body.body, /### Hermes review: ★★☆☆☆ \(2\/5\)/);
+      assert.doesNotMatch(summary!.body.body, /ghs_actions_token/, 'the GitHub token is redacted');
+      assert.match(summary!.body.body, /\[redacted\]/);
+      assert.match(result.outputs, /^cost-usd=0\.17$/m);
+    });
+
+    it('passes the model input through', async () => {
+      const answer = JSON.stringify({ rating: 5, verdict: 'approve', summary: 'Good.', comments: [] });
+      const result = await runAction(undefined, hermesEnv(answer, { REVIEWER_MODEL: 'openai/gpt-5' }));
+      assert.equal(result.code, 0, result.stdout);
+      const [call] = hermesCalls();
+      assert.equal(call.args[call.args.indexOf('-m') + 1], 'openai/gpt-5');
+    });
+
+    it('fails the job when the Hermes run fails, even though it exits 0', async () => {
+      const result = await runAction(undefined, hermesEnv('', { FAKE_HERMES_FAIL: '1' }));
+      assert.equal(result.code, 1);
+      assert.match(result.stdout, /::error::Hermes review failed: .*simulated failure/);
+      const [summary] = posted('POST', '/repos/o/r/issues/7/comments');
+      assert.match(summary!.body.body, /### Hermes review[\s\S]*could not run/);
+    });
+
+    it('fails clearly without an OpenRouter key', async () => {
+      const result = await runAction(undefined, hermesEnv('{}', { OPENROUTER_API_KEY: '' }));
+      assert.equal(result.code, 1);
+      assert.match(result.stdout, /No OpenRouter API key/);
+      assert.equal(hermesCalls().length, 0);
+    });
   });
 });

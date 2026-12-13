@@ -1,6 +1,6 @@
 name: Claude Code PR review
 description: >-
-  Reviews a pull request with Claude Code, posts inline comments and a summary with a 1-5 rating,
+  Reviews a pull request with Claude Code (or Hermes Agent on OpenRouter), posts inline comments and a summary with a 1-5 rating,
   and fails the job when it finds blocking issues so a required check can stop the merge.
 author: C-Hipple
 branding:
@@ -8,6 +8,16 @@ branding:
   color: orange
 
 inputs:
+  agent:
+    description: >-
+      Which agent runs the review: claude (Claude Code, the default) or hermes (Hermes Agent with a model on
+      OpenRouter, which needs openrouter-api-key). Set it from a repository variable to switch without editing the
+      workflow (see the README).
+    required: false
+    default: claude
+  openrouter-api-key:
+    description: OpenRouter API key, used when agent is hermes.
+    required: false
   anthropic-api-key:
     description: Anthropic API key. Set this or claude-code-oauth-token (from `claude setup-token`), unless the runner already has a Claude login.
     required: false
@@ -27,15 +37,17 @@ inputs:
     required: false
     default: 'true'
   model:
-    description: Claude model, e.g. opus, sonnet or a full model name.
+    description: >-
+      Model to review with. For claude, a Claude model such as opus, sonnet or a full name (default claude-opus-5-5).
+      For hermes, an OpenRouter model slug such as anthropic/claude-opus-5.5 (the default), openai/gpt-5.5 or
+      google/gemini-3.6-flash.
     required: false
-    default: claude-opus-5-5
   effort:
-    description: low, medium, high, xhigh or max.
+    description: Reasoning effort, low, medium, high, xhigh or max. With hermes it is passed on to the model where OpenRouter supports it.
     required: false
     default: high
   max-budget-usd:
-    description: Spending cap per review.
+    description: Spending cap per review (claude only).
     required: false
   timeout-minutes:
     description: Kill the review if it runs longer than this.
@@ -57,6 +69,10 @@ inputs:
     required: false
   claude-version:
     description: Claude Code version to install when the runner has no `claude` on PATH (any value other than latest always installs that version).
+    required: false
+    default: latest
+  hermes-version:
+    description: Hermes Agent version to install from PyPI when agent is hermes and the runner has no `hermes` on PATH (any value other than latest always installs that version).
     required: false
     default: latest
 
@@ -98,6 +114,7 @@ runs:
 
     - name: Find or install Claude Code
       id: claude
+      if: inputs.agent != 'hermes'
       shell: bash
       env:
         CLAUDE_VERSION: ${{ inputs.claude-version }}
@@ -110,12 +127,50 @@ runs:
           echo "bin=$prefix/node_modules/.bin/claude" >> "$GITHUB_OUTPUT"
         fi
 
+    - name: Check Python
+      id: python
+      if: inputs.agent == 'hermes'
+      shell: bash
+      run: |
+        if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] < (3, 15) else 1)'; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Python
+      if: inputs.agent == 'hermes' && steps.python.outputs.ok != 'true'
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+
+    - name: Find or install Hermes Agent
+      id: hermes
+      if: inputs.agent == 'hermes'
+      shell: bash
+      env:
+        HERMES_VERSION: ${{ inputs.hermes-version }}
+      run: |
+        if command -v hermes >/dev/null && [ "$HERMES_VERSION" = "latest" ]; then
+          echo "bin=$(command -v hermes)" >> "$GITHUB_OUTPUT"
+        else
+          venv="$RUNNER_TEMP/hermes-agent"
+          python3 -m venv "$venv"
+          spec="hermes-agent"
+          [ "$HERMES_VERSION" = "latest" ] || spec="hermes-agent==$HERMES_VERSION"
+          "$venv/bin/pip" install --quiet --disable-pip-version-check "$spec"
+          echo "bin=$venv/bin/hermes" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Review
       id: review
       shell: bash
       env:
         ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
         CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude-code-oauth-token }}
+        OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
+        REVIEWER_AGENT: ${{ inputs.agent }}
+        REVIEWER_HERMES_BIN: ${{ steps.hermes.outputs.bin }}
         REVIEWER_GITHUB_TOKEN: ${{ inputs.github-token }}
         REVIEWER_CLAUDE_BIN: ${{ steps.claude.outputs.bin }}
         REVIEWER_MIN_RATING: ${{ inputs.min-rating }}
