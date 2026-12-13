@@ -91,6 +91,7 @@ describe('GitHub Action', () => {
       if (path === '/repos/o/r/pulls/7/reviews' && req.method === 'POST') return json(200, { id: 1, html_url: 'r' });
       if (path.startsWith('/repos/o/r/issues/7/comments?')) return json(200, existingComments);
       if (path === '/repos/o/r/issues/7/comments' && req.method === 'POST') return json(201, { id: 9, html_url: 'https://c/new' });
+      if (path === '/repos/o/r/issues/comments/4' && req.method === 'PATCH') return json(403, { message: 'not yours' });
       if (path.startsWith('/repos/o/r/issues/comments/') && req.method === 'PATCH') return json(200, { id: 3, html_url: 'https://c/3' });
       json(404, { message: `unexpected ${req.method} ${path}` });
     });
@@ -205,6 +206,17 @@ describe('GitHub Action', () => {
     assert.equal(edit!.path, '/repos/o/r/issues/comments/3', 'only the bot’s own summary is edited');
     assert.match(edit!.body.body, /Blocking/);
     assert.match(result.outputs, /^passed=false$/m);
+  });
+
+  it('posts a new summary when the earlier one belongs to another bot', async () => {
+    existingComments = [
+      { id: 4, body: '<!-- simple-reviewer:summary -->\nold', html_url: 'x', user: { login: 'github-actions[bot]', type: 'Bot' } },
+    ];
+    const result = await runAction({ rating: 5, verdict: 'approve', summary: 'Good.', comments: [] });
+    assert.equal(result.code, 0, result.stdout);
+    assert.equal(posted('PATCH', '/repos/o/r/issues/comments/4').length, 1);
+    assert.equal(posted('POST', '/repos/o/r/issues/7/comments').length, 1);
+    assert.match(result.outputs, /^summary-url=https:\/\/c\/new$/m);
   });
 
   it('only warns when blocking is off', async () => {

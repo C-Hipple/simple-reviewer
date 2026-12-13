@@ -73,6 +73,30 @@ jobs:
 
 Outputs: `rating`, `verdict`, `passed`, `cost-usd`, `summary-url`.
 
+### Posting under your own name
+
+With the default token, comments come from `github-actions[bot]`. To post under your own name and avatar, use a GitHub App token:
+
+1. Create a GitHub App, or reuse the one from the server setup below. It needs these repository permissions: *Pull requests: Read and write*, *Contents: Read*. It doesn't need a webhook. The app's name is the name reviews appear under.
+2. Install it on the repository.
+3. Add the App ID as an Actions **variable**, `REVIEWER_APP_ID`. Add a private key as a **secret**, `REVIEWER_APP_PRIVATE_KEY`.
+4. Mint a token in the job and pass it to the action:
+
+```yaml
+    steps:
+      - uses: actions/create-github-app-token@v2
+        id: app-token
+        with:
+          app-id: ${{ vars.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+      - uses: C-Hipple/simple-reviewer@main
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+```
+
+The check itself still runs as the workflow job. On PRs that already have a `github-actions[bot]` summary, the first run under the App posts a new summary, because the App can't edit the old one.
+
 ### Using your own machine's Claude login
 
 Register your machine as a [self-hosted runner](https://docs.github.com/actions/hosting-your-own-runners) and set `runs-on: self-hosted`. Leave both credential inputs empty. The action finds the `claude` already on `PATH` and uses its login.

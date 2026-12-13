@@ -21,8 +21,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # Optional: post as your own GitHub App ("<app-name>[bot]") instead of github-actions[bot].
+      # Uncomment, add the REVIEWER_APP_ID variable and REVIEWER_APP_PRIVATE_KEY secret, and pass
+      # the token below as github-token.
+      # - uses: actions/create-github-app-token@v2
+      #   id: app-token
+      #   with:
+      #     app-id: ${{ vars.REVIEWER_APP_ID }}
+      #     private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
       - uses: C-Hipple/simple-reviewer@main
         with:
+          # github-token: ${{ steps.app-token.outputs.token }}
           # One of these two. `claude setup-token` prints an OAuth token for a Claude subscription.
           claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}

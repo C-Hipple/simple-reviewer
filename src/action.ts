@@ -144,10 +144,16 @@ async function upsertSummary(gh: GitHubClient, repo: string, number: number, bod
   const text = `${MARKER}\n${body}`;
   const comments = await gh.listIssueComments(repo, number);
   const existing = comments.findLast((c) => c.body?.includes(MARKER) && c.user?.type === 'Bot');
-  const comment = existing
-    ? await gh.updateIssueComment(repo, existing.id, text)
-    : await gh.createIssueComment(repo, number, text);
-  return comment.html_url;
+  if (existing) {
+    try {
+      return (await gh.updateIssueComment(repo, existing.id, text)).html_url;
+    } catch (error) {
+      // The earlier summary was posted by a different identity (e.g. github-actions before
+      // switching to an App token), which this token can't edit: start a new one.
+      if (!(error instanceof GitHubError && (error.status === 403 || error.status === 404))) throw error;
+    }
+  }
+  return (await gh.createIssueComment(repo, number, text)).html_url;
 }
 
 async function tryUpsertSummary(gh: GitHubClient, repo: string, number: number, body: string): Promise<string | undefined> {
