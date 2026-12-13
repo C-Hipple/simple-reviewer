@@ -84,8 +84,8 @@ export function loadConfig(): Config {
     webhookSecret: str('GITHUB_WEBHOOK_SECRET'),
 
     claudeBin: str('CLAUDE_BIN') ?? 'claude',
-    claudeModel: str('CLAUDE_MODEL'),
-    claudeEffort: str('CLAUDE_EFFORT'),
+    claudeModel: str('CLAUDE_MODEL') ?? 'claude-opus-5-5',
+    claudeEffort: str('CLAUDE_EFFORT') ?? 'high',
     claudeMaxBudgetUsd: str('CLAUDE_MAX_BUDGET_USD'),
     claudeTimeoutMs: int('CLAUDE_TIMEOUT_MINUTES', 20) * 60_000,
     reviewInstructions: str('REVIEW_INSTRUCTIONS'),

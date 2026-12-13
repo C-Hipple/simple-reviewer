@@ -62,7 +62,7 @@ jobs:
 | `github-token` | `github.token` | Needs `pull-requests: write` and `contents: read` |
 | `min-rating` | `4` | Lowest rating that passes |
 | `blocking` | `true` | `false` turns failures into warnings |
-| `model` / `effort` | CLI default | e.g. `opus`; `low` … `max` |
+| `model` / `effort` | `claude-opus-5-5` / `high` | Any model name; `low` … `max` |
 | `max-budget-usd` | | Spending cap per review |
 | `timeout-minutes` | `20` | Kill a review that runs longer |
 | `instructions` | | Extra guidance added to the reviewer prompt |
@@ -171,8 +171,8 @@ Set these in `.env` or the environment. All are optional except the three `GITHU
 | `PUBLIC_URL` | | Prefills the webhook URL on `/setup` |
 | `DASHBOARD_PASSWORD` | | Puts the dashboard and `/setup` behind a password login (see below). Unset = local requests only |
 | `CLAUDE_BIN` | `claude` | Path to the Claude Code CLI |
-| `CLAUDE_MODEL` | CLI default | e.g. `opus`, `sonnet`, or a full model name |
-| `CLAUDE_EFFORT` | CLI default | `low`, `medium`, `high`, `xhigh` or `max` |
+| `CLAUDE_MODEL` | `claude-opus-5-5` | e.g. `opus`, `sonnet`, or a full model name |
+| `CLAUDE_EFFORT` | `high` | `low`, `medium`, `high`, `xhigh` or `max` |
 | `CLAUDE_MAX_BUDGET_USD` | | Spending cap per review |
 | `CLAUDE_TIMEOUT_MINUTES` | `20` | A review that runs longer is killed |
 | `REVIEW_INSTRUCTIONS` | | Extra guidance added to the reviewer prompt |

@@ -14,7 +14,7 @@ swap_size_mb = 512
   WORK_DIR = "/tmp/simple-reviewer"
   # Optional tuning, e.g. cap spend per review:
   # CLAUDE_MAX_BUDGET_USD = "2"
-  # CLAUDE_MODEL = "sonnet"
+  # CLAUDE_MODEL = "claude-opus-5-5"  # default; CLAUDE_EFFORT defaults to "high"
 
 [http_service]
   internal_port = 3000

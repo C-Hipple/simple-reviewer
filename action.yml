@@ -27,11 +27,13 @@ inputs:
     required: false
     default: 'true'
   model:
-    description: Claude model, e.g. opus, sonnet or a full model name. Defaults to the CLI default.
+    description: Claude model, e.g. opus, sonnet or a full model name.
     required: false
+    default: claude-opus-5-5
   effort:
     description: low, medium, high, xhigh or max.
     required: false
+    default: high
   max-budget-usd:
     description: Spending cap per review.
     required: false
