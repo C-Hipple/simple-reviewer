@@ -181,10 +181,10 @@ export function buildArgs(options: RunOptions): string[] {
 }
 
 /**
- * Environment for the Claude process: never hand it GitHub credentials, the Actions runtime
+ * Environment for an agent process: never hand it GitHub credentials, the Actions runtime
  * tokens or action inputs.
  */
-function childEnv(): NodeJS.ProcessEnv {
+export function childEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (/^(GITHUB_|ACTIONS_|INPUT_|REVIEWER_)/.test(key) || key === 'CLAUDECODE') delete env[key];
@@ -194,9 +194,23 @@ function childEnv(): NodeJS.ProcessEnv {
 
 export class ClaudeError extends Error {}
 
-export async function runClaude(options: RunOptions): Promise<ClaudeRun> {
-  const args = buildArgs(options);
-  const child = spawn(options.bin, args, { cwd: options.cwd, env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+export interface ProcessResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+}
+
+/** Run an agent CLI with a hard timeout, feeding `stdin` and collecting its output. */
+export async function runProcess(options: {
+  bin: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  stdin: string;
+  timeoutMs: number;
+  name: string;
+}): Promise<ProcessResult> {
+  const child = spawn(options.bin, options.args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'] });
 
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
@@ -214,13 +228,28 @@ export async function runClaude(options: RunOptions): Promise<ClaudeRun> {
     child.on('error', (error) => reject(new ClaudeError(`failed to start "${options.bin}": ${error.message}`)));
     child.on('close', (code) => resolve(code));
     child.stdin.on('error', () => {}); // EPIPE if the CLI exits early; the exit code tells the story.
-    child.stdin.end(options.prompt);
+    child.stdin.end(options.stdin);
   }).finally(() => clearTimeout(timer));
 
-  const out = Buffer.concat(stdout).toString('utf8');
-  const err = Buffer.concat(stderr).toString('utf8').trim();
-  if (timedOut) throw new ClaudeError(`Claude Code timed out after ${Math.round(options.timeoutMs / 60_000)} minutes`);
-  return parseClaudeOutput(out, exitCode, err);
+  if (timedOut) throw new ClaudeError(`${options.name} timed out after ${Math.round(options.timeoutMs / 60_000)} minutes`);
+  return {
+    stdout: Buffer.concat(stdout).toString('utf8'),
+    stderr: Buffer.concat(stderr).toString('utf8').trim(),
+    exitCode,
+  };
+}
+
+export async function runClaude(options: RunOptions): Promise<ClaudeRun> {
+  const { stdout, stderr, exitCode } = await runProcess({
+    bin: options.bin,
+    args: buildArgs(options),
+    cwd: options.cwd,
+    env: childEnv(),
+    stdin: options.prompt,
+    timeoutMs: options.timeoutMs,
+    name: 'Claude Code',
+  });
+  return parseClaudeOutput(stdout, exitCode, stderr);
 }
 
 export function parseClaudeOutput(out: string, exitCode: number | null, stderr = ''): ClaudeRun {

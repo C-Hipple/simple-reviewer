@@ -1,6 +1,6 @@
 /**
  * GitHub Actions entry point. Runs inside the target repository's CI on a pull request:
- * reviews the PR head with Claude Code, posts inline comments plus one summary comment that is
+ * reviews the PR head with Claude Code (or Hermes Agent on OpenRouter), posts inline comments plus one summary comment that is
  * updated in place on every push, and fails the job when the review finds blocking problems,
  * so a required status check keeps the PR from merging.
  *
@@ -10,21 +10,29 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildPrompt, runClaude, type ClaudeComment, type ClaudeReview } from './claude.ts';
+import { buildPrompt, runClaude, type ClaudeComment, type ClaudeReview, type ClaudeRun } from './claude.ts';
 import { annotateDiff, indexDiff } from './diff.ts';
 import { checkoutCommit } from './git.ts';
 import { GitHubClient, GitHubError, type PullRequest } from './github.ts';
+import { DEFAULT_HERMES_MODEL, MAX_HERMES_INLINE_DIFF_BYTES, runHermes } from './hermes.ts';
 import { buildReviewBody, evaluateGate, placeComments, stars, type Gate } from './review.ts';
 
 const MARKER = '<!-- simple-reviewer:summary -->';
 const MAX_INLINE_DIFF_CHARS = 200_000;
 
+export type Agent = 'claude' | 'hermes';
+const AGENT_NAMES: Record<Agent, string> = { claude: 'Claude Code', hermes: 'Hermes' };
+
 interface ActionInputs {
+  agent: Agent;
+  /** How the reviewer is named in comments, annotations and logs. */
+  name: string;
   token: string;
   repo: string;
   apiUrl: string;
   runUrl: string | undefined;
   claudeBin: string;
+  hermesBin: string;
   model: string | undefined;
   effort: string | undefined;
   maxBudgetUsd: string | undefined;
@@ -66,13 +74,18 @@ export function readInputs(): ActionInputs {
   const server = env('GITHUB_SERVER_URL');
   const runId = env('GITHUB_RUN_ID');
   const prNumber = env('REVIEWER_PR_NUMBER');
+  const agent = (env('REVIEWER_AGENT') ?? 'claude').toLowerCase();
+  if (agent !== 'claude' && agent !== 'hermes') throw new Error(`agent must be claude or hermes, got "${agent}"`);
   return {
+    agent,
+    name: AGENT_NAMES[agent],
     token,
     repo,
     apiUrl: (env('GITHUB_API_URL') ?? 'https://api.github.com').replace(/\/+$/, ''),
     runUrl: server && runId ? `${server}/${repo}/actions/runs/${runId}` : undefined,
     claudeBin: env('REVIEWER_CLAUDE_BIN') ?? 'claude',
-    model: env('REVIEWER_MODEL') ?? 'claude-opus-5-5',
+    hermesBin: env('REVIEWER_HERMES_BIN') ?? 'hermes',
+    model: env('REVIEWER_MODEL') ?? (agent === 'hermes' ? DEFAULT_HERMES_MODEL : 'claude-opus-5-5'),
     effort: env('REVIEWER_EFFORT') ?? 'high',
     maxBudgetUsd: env('REVIEWER_MAX_BUDGET_USD'),
     timeoutMs: int('REVIEWER_TIMEOUT_MINUTES', 20) * 60_000,
@@ -134,9 +147,9 @@ export function gateStatus(gate: Gate, blocking: boolean): string {
   return blocking ? `🛑 **Blocking**: ${why}. This check fails until it is fixed.` : `⚠️ **Issues found**: ${why}.`;
 }
 
-function summaryFooter(sha: string, runUrl: string | undefined): string {
+function summaryFooter(name: string, sha: string, runUrl: string | undefined): string {
   const run = runUrl ? ` · [workflow run](${runUrl})` : '';
-  return `<sub>Claude Code review of ${sha.slice(0, 7)}${run}. Updated on every push; re-run the job to review again.</sub>`;
+  return `<sub>${name} review of ${sha.slice(0, 7)}${run}. Updated on every push; re-run the job to review again.</sub>`;
 }
 
 /** Create the summary comment, or edit the one an earlier run left. */
@@ -174,16 +187,38 @@ function permissionHint(error: unknown): string {
 }
 
 /** Error annotations for blocking findings, so they show on the check run and in "Files changed". */
-function annotate(comments: ClaudeComment[]): void {
+function annotate(name: string, comments: ClaudeComment[]): void {
   for (const c of comments) {
     if (c.severity !== 'critical' && c.severity !== 'major') continue;
-    const props: Record<string, string | number> = { title: `Claude Code: ${c.severity}`, file: c.path, line: c.line };
+    const props: Record<string, string | number> = { title: `${name}: ${c.severity}`, file: c.path, line: c.line };
     if (c.start_line) {
       props.line = c.start_line;
       props.endLine = c.line;
     }
     command('error', c.body.trim().slice(0, 4000), props);
   }
+}
+
+// --- Secrets ---
+
+/** Credentials the reviewer must never echo into a PR comment, even if a prompt injection asks. */
+function secrets(inputs: ActionInputs): string[] {
+  return [inputs.token, process.env.ANTHROPIC_API_KEY, process.env.CLAUDE_CODE_OAUTH_TOKEN, process.env.OPENROUTER_API_KEY].filter(
+    (value): value is string => typeof value === 'string' && value.length >= 8,
+  );
+}
+
+export function redact(text: string, values: string[]): string {
+  return values.reduce((out, value) => out.split(value).join('[redacted]'), text);
+}
+
+export function redactReview(review: ClaudeReview, values: string[]): ClaudeReview {
+  if (values.length === 0) return review;
+  return {
+    ...review,
+    summary: redact(review.summary, values),
+    comments: review.comments.map((c) => ({ ...c, path: redact(c.path, values), body: redact(c.body, values) })),
+  };
 }
 
 // --- Main ---
@@ -216,7 +251,11 @@ async function review(inputs: ActionInputs, gh: GitHubClient, pr: PullRequest, w
 
   let diffFile: string | undefined;
   const addDirs: string[] = [];
-  if (annotated.length > MAX_INLINE_DIFF_CHARS) {
+  const tooLarge =
+    inputs.agent === 'hermes'
+      ? Buffer.byteLength(annotated) > MAX_HERMES_INLINE_DIFF_BYTES
+      : annotated.length > MAX_INLINE_DIFF_CHARS;
+  if (tooLarge) {
     const metaDir = join(workDir, 'meta');
     await mkdir(metaDir);
     diffFile = join(metaDir, 'pr.diff');
@@ -224,42 +263,57 @@ async function review(inputs: ActionInputs, gh: GitHubClient, pr: PullRequest, w
     addDirs.push(metaDir);
   }
 
-  console.log(`Reviewing ${repo}#${pr.number} at ${pr.head.sha.slice(0, 7)} with Claude Code…`);
-  const run = await runClaude({
-    bin: inputs.claudeBin,
-    cwd: repoDir,
-    model: inputs.model,
-    effort: inputs.effort,
-    maxBudgetUsd: inputs.maxBudgetUsd,
-    extraInstructions: inputs.instructions,
-    timeoutMs: inputs.timeoutMs,
-    addDirs,
-    prompt: buildPrompt({
-      repo,
-      number: pr.number,
-      title: pr.title,
-      body: pr.body,
-      author: pr.user?.login,
-      baseRef: pr.base.ref,
-      headRef: pr.head.ref,
-      headSha: pr.head.sha,
-      annotatedDiff: annotated,
-      diffFile,
-      hasCheckout,
-    }),
+  console.log(`Reviewing ${repo}#${pr.number} at ${pr.head.sha.slice(0, 7)} with ${inputs.name} (${inputs.model})…`);
+  const prompt = buildPrompt({
+    repo,
+    number: pr.number,
+    title: pr.title,
+    body: pr.body,
+    author: pr.user?.login,
+    baseRef: pr.base.ref,
+    headRef: pr.head.ref,
+    headSha: pr.head.sha,
+    annotatedDiff: annotated,
+    diffFile,
+    hasCheckout,
   });
-  return { run, diff };
+  let run: ClaudeRun;
+  if (inputs.agent === 'hermes') {
+    if (inputs.maxBudgetUsd) command('warning', '`max-budget-usd` is not supported with Hermes and is ignored; `timeout-minutes` still applies.');
+    run = await runHermes({
+      bin: inputs.hermesBin,
+      cwd: repoDir,
+      model: inputs.model,
+      effort: inputs.effort,
+      extraInstructions: inputs.instructions,
+      timeoutMs: inputs.timeoutMs,
+      prompt,
+    });
+  } else {
+    run = await runClaude({
+      bin: inputs.claudeBin,
+      cwd: repoDir,
+      model: inputs.model,
+      effort: inputs.effort,
+      maxBudgetUsd: inputs.maxBudgetUsd,
+      extraInstructions: inputs.instructions,
+      timeoutMs: inputs.timeoutMs,
+      addDirs,
+      prompt,
+    });
+  }
+  return { run: { ...run, review: redactReview(run.review, secrets(inputs)) }, diff };
 }
 
 async function publish(inputs: ActionInputs, gh: GitHubClient, pr: PullRequest, result: ClaudeReview, diff: string, gate: Gate) {
   const { repo } = inputs;
   const sha = pr.head.sha;
   const status = gateStatus(gate, inputs.blocking);
-  const footer = summaryFooter(sha, inputs.runUrl);
+  const footer = summaryFooter(inputs.name, sha, inputs.runUrl);
   let { inline, unplaced } = placeComments(result.comments, indexDiff(diff));
 
   if (inline.length > 0) {
-    const reviewBody = `**Claude Code** left ${inline.length} inline comment(s) on ${sha.slice(0, 7)}: ${stars(result.rating)} (${result.rating}/5). See the summary comment for the overall verdict.`;
+    const reviewBody = `**${inputs.name}** left ${inline.length} inline comment(s) on ${sha.slice(0, 7)}: ${stars(result.rating)} (${result.rating}/5). See the summary comment for the overall verdict.`;
     try {
       await gh.createReview(repo, pr.number, { commit_id: sha, event: 'COMMENT', body: reviewBody, comments: inline });
     } catch (error) {
@@ -274,14 +328,14 @@ async function publish(inputs: ActionInputs, gh: GitHubClient, pr: PullRequest, 
     }
   }
 
-  const body = buildReviewBody(result, { status, unplaced, footer });
+  const body = buildReviewBody(result, { name: inputs.name, status, unplaced, footer });
   await writeStepSummary(body);
   return tryUpsertSummary(gh, repo, pr.number, body);
 }
 
 export async function main(): Promise<number> {
   // An empty secret is passed through as an empty variable; don't let it shadow a stored login.
-  for (const key of ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN']) {
+  for (const key of ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENROUTER_API_KEY']) {
     if (process.env[key] !== undefined && !process.env[key]!.trim()) delete process.env[key];
   }
   const inputs = readInputs();
@@ -310,12 +364,12 @@ export async function main(): Promise<number> {
       outcome = await review(inputs, gh, pr, workDir);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      command('error', `Claude Code review failed: ${message}`);
+      command('error', `${inputs.name} review failed: ${redact(message, secrets(inputs))}`);
       await tryUpsertSummary(
         gh,
         inputs.repo,
         number,
-        `### Claude Code review\n\n❌ **The review could not run** on ${pr.head.sha.slice(0, 7)}. See the workflow log for details; re-run the job to try again.\n\n${summaryFooter(pr.head.sha, inputs.runUrl)}`,
+        `### ${inputs.name} review\n\n❌ **The review could not run** on ${pr.head.sha.slice(0, 7)}. See the workflow log for details; re-run the job to try again.\n\n${summaryFooter(inputs.name, pr.head.sha, inputs.runUrl)}`,
       );
       return 1;
     }
@@ -326,7 +380,7 @@ export async function main(): Promise<number> {
 
     const { run, diff } = outcome;
     const gate = evaluateGate(run.review, inputs.minRating);
-    annotate(run.review.comments);
+    annotate(inputs.name, run.review.comments);
     const summaryUrl = await publish(inputs, gh, pr, run.review, diff, gate);
     await setOutputs({
       rating: run.review.rating,
@@ -339,7 +393,7 @@ export async function main(): Promise<number> {
     const cost = run.costUsd === undefined ? '' : ` ($${run.costUsd.toFixed(2)})`;
     console.log(`Rating ${run.review.rating}/5, verdict ${run.review.verdict}, ${run.review.comments.length} comment(s)${cost}.`);
     if (gate.passed) return 0;
-    const reason = `Claude Code review: ${gate.reasons.join('; ')}`;
+    const reason = `${inputs.name} review: ${gate.reasons.join('; ')}`;
     if (!inputs.blocking) {
       command('warning', reason);
       return 0;

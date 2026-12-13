@@ -92,10 +92,10 @@ export function evaluateGate(review: ClaudeReview, minRating: number): Gate {
 
 export function buildReviewBody(
   review: ClaudeReview,
-  options: { status: string; unplaced: ClaudeComment[]; footer: string },
+  options: { name?: string; status: string; unplaced: ClaudeComment[]; footer: string },
 ): string {
   const { status, unplaced } = options;
-  const parts = [`### Claude Code review: ${stars(review.rating)} (${review.rating}/5)`, status];
+  const parts = [`### ${options.name ?? 'Claude Code'} review: ${stars(review.rating)} (${review.rating}/5)`, status];
   if (review.summary.trim()) parts.push(review.summary.trim());
 
   if (unplaced.length > 0) {
