@@ -180,11 +180,14 @@ export function buildArgs(options: RunOptions): string[] {
   return args;
 }
 
-/** Environment for the Claude process: never hand it the app's own GitHub credentials. */
+/**
+ * Environment for the Claude process: never hand it GitHub credentials, the Actions runtime
+ * tokens or action inputs.
+ */
 function childEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith('GITHUB_') || key === 'CLAUDECODE') delete env[key];
+    if (/^(GITHUB_|ACTIONS_|INPUT_|REVIEWER_)/.test(key) || key === 'CLAUDECODE') delete env[key];
   }
   return env;
 }

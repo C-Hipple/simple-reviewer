@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { ClaudeComment, ClaudeReview } from '../src/claude.ts';
 import { indexDiff } from '../src/diff.ts';
-import { buildReviewBody, decideEvent, placeComments, stars } from '../src/review.ts';
+import { buildReviewBody, decideEvent, evaluateGate, placeComments, stars } from '../src/review.ts';
 
 const DIFF = `diff --git a/a.ts b/a.ts
 --- a/a.ts
@@ -125,5 +125,19 @@ describe('buildReviewBody', () => {
   it('renders stars', () => {
     assert.equal(stars(1), '★☆☆☆☆');
     assert.equal(stars(5), '★★★★★');
+  });
+});
+
+describe('evaluateGate', () => {
+  it('passes a clean review at or above the threshold', () => {
+    assert.deepEqual(evaluateGate(review({ rating: 4 }), 4), { passed: true, reasons: [] });
+    assert.equal(evaluateGate(review({ rating: 3, verdict: 'comment' }), 3).passed, true);
+  });
+
+  it('fails on critical/major findings, a low rating or a request for changes', () => {
+    const blocked = evaluateGate(review({ comments: [comment({ severity: 'critical' }), comment({ severity: 'nit' })] }), 4);
+    assert.deepEqual(blocked.reasons, ['1 critical/major finding(s)']);
+    assert.match(evaluateGate(review({ rating: 3 }), 4).reasons[0]!, /below the required 4\/5/);
+    assert.deepEqual(evaluateGate(review({ rating: 4, verdict: 'request_changes' }), 3).reasons, ['the reviewer requested changes']);
   });
 });

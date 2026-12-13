@@ -91,13 +91,30 @@ export function decideEvent(review: ClaudeReview, options: { autoApprove: boolea
   return { event: 'APPROVE' };
 }
 
+export interface Gate {
+  passed: boolean;
+  /** Why the gate failed; empty when it passed. */
+  reasons: string[];
+}
+
+/** The CI merge gate: no critical/major findings, rating at or above the threshold, no "request changes". */
+export function evaluateGate(review: ClaudeReview, minRating: number): Gate {
+  const reasons: string[] = [];
+  const blocking = review.comments.filter((c) => c.severity === 'critical' || c.severity === 'major').length;
+  if (blocking > 0) reasons.push(`${blocking} critical/major finding(s)`);
+  if (review.rating < minRating) reasons.push(`rating ${review.rating}/5 is below the required ${minRating}/5`);
+  if (review.verdict === 'request_changes' && reasons.length === 0) reasons.push('the reviewer requested changes');
+  return { passed: reasons.length === 0, reasons };
+}
+
 export function buildReviewBody(
   review: ClaudeReview,
-  options: { decision: Decision; unplaced: ClaudeComment[]; headSha: string },
+  options: { decision: Decision; unplaced: ClaudeComment[]; headSha: string; status?: string; footer?: string },
 ): string {
   const { decision, unplaced } = options;
   let status: string;
-  if (decision.event === 'APPROVE') status = '✅ **Approved**: looks good to merge.';
+  if (options.status) status = options.status;
+  else if (decision.event === 'APPROVE') status = '✅ **Approved**: looks good to merge.';
   else if (review.verdict === 'approve') status = `👍 **Looks good**, but not auto-approved (${decision.heldBack}).`;
   else if (review.verdict === 'request_changes') status = '🛑 **Needs changes** before merging.';
   else status = '💬 **Changes suggested.**';
@@ -115,6 +132,6 @@ export function buildReviewBody(
     );
   }
 
-  const footer = `<sub>Automated review of ${options.headSha.slice(0, 7)} by Claude Code. Comment \`/review\` to run it again.</sub>`;
+  const footer = options.footer ?? `<sub>Automated review of ${options.headSha.slice(0, 7)} by Claude Code. Comment \`/review\` to run it again.</sub>`;
   return `${truncate(parts.join('\n\n'), MAX_BODY_CHARS)}\n\n${footer}`;
 }

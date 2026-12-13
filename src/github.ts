@@ -55,11 +55,35 @@ interface Review {
   user: { login: string } | null;
 }
 
+export interface IssueComment {
+  id: number;
+  body?: string;
+  html_url: string;
+  user: { login: string; type?: string } | null;
+}
+
 interface RequestOptions {
   body?: unknown;
   accept?: string;
   token: string;
   scheme?: 'token' | 'Bearer';
+}
+
+async function githubRequest(apiUrl: string, method: string, path: string, options: RequestOptions): Promise<Response> {
+  const headers: Record<string, string> = {
+    accept: options.accept ?? 'application/vnd.github+json',
+    authorization: `${options.scheme ?? 'token'} ${options.token}`,
+    'user-agent': 'simple-reviewer',
+    'x-github-api-version': '2022-11-28',
+  };
+  let body: string | undefined;
+  if (options.body !== undefined) {
+    headers['content-type'] = 'application/json';
+    body = JSON.stringify(options.body);
+  }
+  const response = await fetch(`${apiUrl}${path}`, { method, headers, body });
+  if (!response.ok) throw new GitHubError(method, path, response.status, await response.text());
+  return response;
 }
 
 export class GitHubApp {
@@ -75,25 +99,8 @@ export class GitHubApp {
     this.#privateKey = privateKey;
   }
 
-  async #request(method: string, path: string, options: RequestOptions): Promise<Response> {
-    const headers: Record<string, string> = {
-      accept: options.accept ?? 'application/vnd.github+json',
-      authorization: `${options.scheme ?? 'token'} ${options.token}`,
-      'user-agent': 'simple-reviewer',
-      'x-github-api-version': '2022-11-28',
-    };
-    let body: string | undefined;
-    if (options.body !== undefined) {
-      headers['content-type'] = 'application/json';
-      body = JSON.stringify(options.body);
-    }
-    const response = await fetch(`${this.#apiUrl}${path}`, { method, headers, body });
-    if (!response.ok) throw new GitHubError(method, path, response.status, await response.text());
-    return response;
-  }
-
   async #json<T>(method: string, path: string, options: RequestOptions): Promise<T> {
-    const response = await this.#request(method, path, options);
+    const response = await githubRequest(this.#apiUrl, method, path, options);
     return (await response.json()) as T;
   }
 
@@ -126,31 +133,26 @@ export class GitHubApp {
   }
 
   forInstallation(installationId: number): InstallationClient {
-    return new InstallationClient(this, installationId);
-  }
-
-  /** @internal used by InstallationClient */
-  async requestAs(installationId: number, method: string, path: string, options: Omit<RequestOptions, 'token'> = {}) {
-    const token = await this.installationToken(installationId);
-    return this.#request(method, path, { ...options, token });
+    return new GitHubClient(this.#apiUrl, () => this.installationToken(installationId));
   }
 }
 
-export class InstallationClient {
-  readonly #app: GitHubApp;
-  readonly installationId: number;
+/** REST calls against one repository's pull requests, authenticated by any token source. */
+export class GitHubClient {
+  readonly #apiUrl: string;
+  readonly token: () => Promise<string>;
 
-  constructor(app: GitHubApp, installationId: number) {
-    this.#app = app;
-    this.installationId = installationId;
+  constructor(apiUrl: string, token: () => Promise<string>) {
+    this.#apiUrl = apiUrl;
+    this.token = token;
   }
 
-  token(): Promise<string> {
-    return this.#app.installationToken(this.installationId);
+  async #request(method: string, path: string, options: Omit<RequestOptions, 'token'> = {}): Promise<Response> {
+    return githubRequest(this.#apiUrl, method, path, { ...options, token: await this.token() });
   }
 
   async #json<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const response = await this.#app.requestAs(this.installationId, method, path, { body });
+    const response = await this.#request(method, path, { body });
     return (await response.json()) as T;
   }
 
@@ -164,7 +166,7 @@ export class InstallationClient {
    */
   async getPullDiff(repo: string, number: number): Promise<string> {
     try {
-      const response = await this.#app.requestAs(this.installationId, 'GET', `/repos/${repo}/pulls/${number}`, {
+      const response = await this.#request('GET', `/repos/${repo}/pulls/${number}`, {
         accept: 'application/vnd.github.diff',
       });
       return await response.text();
@@ -210,4 +212,25 @@ export class InstallationClient {
       event: 'DISMISS',
     });
   }
+
+  async listIssueComments(repo: string, number: number): Promise<IssueComment[]> {
+    const comments: IssueComment[] = [];
+    for (let page = 1; page <= 30; page++) {
+      const batch = await this.#json<IssueComment[]>('GET', `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
+      comments.push(...batch);
+      if (batch.length < 100) break;
+    }
+    return comments;
+  }
+
+  createIssueComment(repo: string, number: number, body: string): Promise<IssueComment> {
+    return this.#json('POST', `/repos/${repo}/issues/${number}/comments`, { body });
+  }
+
+  updateIssueComment(repo: string, id: number, body: string): Promise<IssueComment> {
+    return this.#json('PATCH', `/repos/${repo}/issues/comments/${id}`, { body });
+  }
 }
+
+/** A client acting as one installation of the GitHub App. */
+export type InstallationClient = GitHubClient;

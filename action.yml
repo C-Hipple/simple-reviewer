@@ -1,0 +1,129 @@
+name: Claude Code PR review
+description: >-
+  Reviews a pull request with Claude Code, posts inline comments and a summary with a 1-5 rating,
+  and fails the job when it finds blocking issues so a required check can stop the merge.
+author: C-Hipple
+branding:
+  icon: check-circle
+  color: orange
+
+inputs:
+  anthropic-api-key:
+    description: Anthropic API key. Set this or claude-code-oauth-token (from `claude setup-token`), unless the runner already has a Claude login.
+    required: false
+  claude-code-oauth-token:
+    description: Claude Code OAuth token from `claude setup-token`, to bill a Claude subscription instead of the API.
+    required: false
+  github-token:
+    description: Token used to read the PR and post comments. Needs pull-requests write and contents read.
+    required: false
+    default: ${{ github.token }}
+  min-rating:
+    description: Lowest rating (1-5) that passes. Any critical or major finding fails regardless.
+    required: false
+    default: '4'
+  blocking:
+    description: Fail the job when the review does not pass. Set to false for advisory-only reviews.
+    required: false
+    default: 'true'
+  model:
+    description: Claude model, e.g. opus, sonnet or a full model name. Defaults to the CLI default.
+    required: false
+  effort:
+    description: low, medium, high, xhigh or max.
+    required: false
+  max-budget-usd:
+    description: Spending cap per review.
+    required: false
+  timeout-minutes:
+    description: Kill the review if it runs longer than this.
+    required: false
+    default: '20'
+  instructions:
+    description: Extra guidance appended to the reviewer prompt (what your team cares about).
+    required: false
+  review-drafts:
+    description: Also review draft PRs. Otherwise drafts pass and are reviewed when marked ready.
+    required: false
+    default: 'false'
+  checkout:
+    description: Check out the PR head so Claude can read the rest of the repository (false = diff only).
+    required: false
+    default: 'true'
+  pr-number:
+    description: PR to review when the workflow is not triggered by a pull_request event (e.g. workflow_dispatch).
+    required: false
+  claude-version:
+    description: Claude Code version to install when the runner has no `claude` on PATH (any value other than latest always installs that version).
+    required: false
+    default: latest
+
+outputs:
+  rating:
+    description: Rating from 1 to 5.
+    value: ${{ steps.review.outputs.rating }}
+  verdict:
+    description: approve, comment or request_changes.
+    value: ${{ steps.review.outputs.verdict }}
+  passed:
+    description: Whether the review passed the gate.
+    value: ${{ steps.review.outputs.passed }}
+  cost-usd:
+    description: What the review cost, as reported by Claude Code.
+    value: ${{ steps.review.outputs.cost-usd }}
+  summary-url:
+    description: Link to the summary comment on the PR.
+    value: ${{ steps.review.outputs.summary-url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check Node.js
+      id: node
+      shell: bash
+      run: |
+        if command -v node >/dev/null && node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=18)?0:1)'; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Node.js
+      if: steps.node.outputs.ok != 'true'
+      uses: actions/setup-node@v4
+      with:
+        node-version: 24
+
+    - name: Find or install Claude Code
+      id: claude
+      shell: bash
+      env:
+        CLAUDE_VERSION: ${{ inputs.claude-version }}
+      run: |
+        if command -v claude >/dev/null && [ "$CLAUDE_VERSION" = "latest" ]; then
+          echo "bin=$(command -v claude)" >> "$GITHUB_OUTPUT"
+        else
+          prefix="$RUNNER_TEMP/claude-code"
+          npm install --silent --no-fund --no-audit --prefix "$prefix" "@anthropic-ai/claude-code@$CLAUDE_VERSION"
+          echo "bin=$prefix/node_modules/.bin/claude" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Review
+      id: review
+      shell: bash
+      env:
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude-code-oauth-token }}
+        REVIEWER_GITHUB_TOKEN: ${{ inputs.github-token }}
+        REVIEWER_CLAUDE_BIN: ${{ steps.claude.outputs.bin }}
+        REVIEWER_MIN_RATING: ${{ inputs.min-rating }}
+        REVIEWER_BLOCKING: ${{ inputs.blocking }}
+        REVIEWER_MODEL: ${{ inputs.model }}
+        REVIEWER_EFFORT: ${{ inputs.effort }}
+        REVIEWER_MAX_BUDGET_USD: ${{ inputs.max-budget-usd }}
+        REVIEWER_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        REVIEWER_INSTRUCTIONS: ${{ inputs.instructions }}
+        REVIEWER_REVIEW_DRAFTS: ${{ inputs.review-drafts }}
+        REVIEWER_CHECKOUT: ${{ inputs.checkout }}
+        REVIEWER_PR_NUMBER: ${{ inputs.pr-number }}
+      run: node "$GITHUB_ACTION_PATH/src/action.ts"
