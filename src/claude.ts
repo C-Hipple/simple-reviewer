@@ -83,7 +83,7 @@ Focus, in priority order:
 3. Breaking changes: API/behavior changes that callers or users will trip over.
 4. Missing or inadequate tests for risky logic.
 5. Maintainability issues that will clearly cause problems (not style preferences).
-Do not nitpick formatting that a linter or formatter would handle. Do not comment just to praise. Prefer a few high-signal comments over many low-value ones. Only report problems you are confident about after checking the code; if you are unsure, check the code first or leave it out.
+Only comment on issues with real impact: things that would cause a bug, a security hole, a breaking change, data loss, a meaningful performance problem, or clear future maintenance pain. Skip low-impact feedback entirely: style, naming, formatting, wording of comments or docs, minor refactors, "consider" suggestions, and anything a linter or formatter would handle. Do not comment just to praise. If a PR has no significant issues, leave no comments at all; an empty comment list is a good outcome. Only report problems you are confident about after checking the code; if you are unsure, check the code first or leave it out.
 
 Rating rubric:
 5 - Excellent: correct, clean, appropriately tested. Ready to merge.
@@ -92,7 +92,7 @@ Rating rubric:
 2 - Significant problems: likely bugs, missing handling for important cases, or risky design.
 1 - Broken, unsafe, or a fundamentally wrong approach.
 
-Severity per comment: critical (bug/security issue that must be fixed), major (should be fixed before merge), minor (worth fixing), nit (optional polish).
+Severity per comment: critical (bug/security issue that must be fixed), major (should be fixed before merge), minor (a real but smaller problem worth fixing). Avoid nit: if something is only optional polish, do not comment on it.
 Set verdict "approve" only if rating is 4 or 5 and there are no critical or major comments. Use "request_changes" for rating 1-2, otherwise "comment".
 
 Inline comments: the diff in the user message is annotated with OLD and NEW line numbers. Anchor every comment to a line shown in the diff: use side RIGHT with the NEW number for added (+) or context lines, and side LEFT with the OLD number only for removed (-) lines. Comments on lines outside the diff cannot be posted inline, so mention those in the summary instead. Each comment should say what is wrong, why it matters, and how to fix it; use a \`\`\`suggestion block when a concrete replacement for the commented RIGHT-side lines is clear.
