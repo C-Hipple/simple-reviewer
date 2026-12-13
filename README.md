@@ -119,7 +119,7 @@ The check itself still runs as the workflow job. On PRs that already have a `git
 
 ### Using your own machine's Claude login
 
-Register your machine as a [self-hosted runner](https://docs.github.com/actions/hosting-your-own-runners) and set `runs-on: self-hosted`. Leave both credential inputs empty. The action finds the `claude` already on `PATH` and uses its login.
+Register your machine as a [self-hosted runner](https://docs.github.com/actions/hosting-your-own-runners) and set `runs-on: self-hosted`. Leave both credential inputs empty. The action finds the `claude` already on `PATH` and uses its login. Prebuilt binaries cover Linux and macOS on x64 and arm64; on other machines the action builds the reviewer with cargo (see [How the binary gets to the runner](#how-the-binary-gets-to-the-runner)).
 
 ### Pull requests from forks
 
@@ -137,12 +137,20 @@ The PR is untrusted input, and Claude reads it under your Claude credential. The
 - Prompt injection is still possible: a PR can contain text meant to talk the reviewer into approving. The prompt tells Claude to treat PR content as data and flag such attempts.
 - On a public repository, every PR that can run the workflow starts a review billed to your Claude credential.
 
+## How the binary gets to the runner
+
+The reviewer is a single Rust binary, and the action doesn't compile it on each run. `scripts/install.sh` downloads the prebuilt binary for the runner (Linux x64 or arm64, macOS x64 or arm64) from this repository's GitHub release for the version in `Cargo.toml`, which takes a second or two. It only uses a release built from exactly the action's own source: it compares a hash of `src/`, `Cargo.toml` and `Cargo.lock` with the one stored in the release. When there is no matching release (a commit between releases, a fork with its own changes, or another platform), it builds the binary from source with cargo, which adds about a minute, and installs Rust first if the runner has none. Self-hosted runners keep the binary in their tool cache between jobs.
+
+Use `@main` to follow along, or pin a release tag such as `C-Hipple/simple-reviewer@v0.2.0`.
+
 ## Development
 
 ```sh
-npm install        # only dev tooling: TypeScript and Node types
-npm test           # unit tests and an end-to-end test of the action (fake GitHub API, fake claude and hermes binaries, real git)
-npm run typecheck
+cargo test                        # unit tests, and end-to-end tests of the binary (fake GitHub API, fake claude and hermes CLIs, real git)
+cargo clippy --all-targets
+cargo fmt
 ```
 
-Code layout: `action.yml` + `src/action.ts` (the action entry point), `src/claude.ts` (prompt, schema, CLI invocation), `src/hermes.ts` (Hermes Agent invocation and output parsing), `src/diff.ts` (diff parsing and line numbering), `src/review.ts` (comment placement, merge gate, review text), `src/github.ts` (REST calls), `src/git.ts` (sandboxed checkout).
+**Releasing.** A PR that changes `src/` or `Cargo.*` must also bump `version` in `Cargo.toml` (CI checks this). When it merges, the Release workflow builds the binaries and publishes release `v<version>` with them. If a change lands without a bump, that workflow fails, and the action builds from source until the next bump. Releases carry build provenance: `gh attestation verify simple-reviewer-<target>.tar.gz -R C-Hipple/simple-reviewer`.
+
+Code layout: `action.yml` + `scripts/install.sh` (fetches or builds the binary), `src/action.rs` (the entry point), `src/claude.rs` (prompt, schema, Claude Code invocation and output parsing), `src/hermes.rs` (Hermes Agent invocation and output parsing), `src/diff.rs` (diff parsing and line numbering), `src/review.rs` (comment placement, merge gate, review text), `src/github.rs` (REST calls), `src/git.rs` (sandboxed checkout), `src/process.rs` (running a CLI with a timeout).

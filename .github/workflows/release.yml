@@ -1,0 +1,129 @@
+# Publishes the prebuilt binaries that action.yml downloads (see scripts/install.sh).
+#
+# On every push to main that touches the binary: if there is no release for the version in Cargo.toml yet, build the binary
+# for each supported runner platform and publish release v<version> with them. If that release
+# exists but was built from different source, fail: the version needs a bump (until then, the
+# action builds from source on every run, which works but is slower).
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [src/**, Cargo.toml, Cargo.lock, scripts/source-hash.sh, .github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          hash=$(bash scripts/source-hash.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if ! gh release view "v$version" --json tagName >/dev/null 2>&1; then
+            echo "Publishing v$version."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+          asset=simple-reviewer-x86_64-unknown-linux-musl.tar.gz
+          gh release download "v$version" --pattern "$asset" --dir "$RUNNER_TEMP/released"
+          released=$(tar -xzOf "$RUNNER_TEMP/released/$asset" source-hash)
+          if [ "$released" != "$hash" ]; then
+            echo "::error file=Cargo.toml::Release v$version was built from different source. Bump the version in Cargo.toml to publish a new release; until then the action builds from source on every run."
+            exit 1
+          fi
+          echo "v$version is already released from this source."
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, native: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, native: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, native: true }
+          - { target: x86_64-apple-darwin, os: macos-latest, native: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          stage="$RUNNER_TEMP/stage"
+          mkdir -p "$stage" dist
+          cp "target/${{ matrix.target }}/release/simple-reviewer" "$stage/"
+          bash scripts/source-hash.sh > "$stage/source-hash"
+          if [ "${{ matrix.native }}" = true ]; then "$stage/simple-reviewer" --version; fi
+          tar -czf "dist/simple-reviewer-${{ matrix.target }}.tar.gz" -C "$stage" simple-reviewer source-hash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: simple-reviewer-${{ matrix.target }}
+          path: dist/simple-reviewer-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish v${{ needs.plan.outputs.version }}
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: simple-reviewer-*
+          path: dist
+          merge-multiple: true
+
+      # Lets anyone check a binary came from this workflow: gh attestation verify <file> -R <repo>
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: gh release create "v$VERSION" dist/*.tar.gz --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes

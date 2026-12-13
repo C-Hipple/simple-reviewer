@@ -1,0 +1,34 @@
+#!/bin/sh
+# Stand-in for the `hermes` CLI in tests: records how it was invoked, writes a --usage-file
+# report and prints FAKE_HERMES_OUTPUT (the model's final answer) the way `hermes -z` does.
+#
+# Each call appends "call" and key=value lines to $FAKE_HERMES_LOG and writes its arguments,
+# NUL-separated, to $FAKE_HERMES_LOG.args.
+usage_file=
+previous=
+for arg in "$@"; do
+  if [ "$previous" = --usage-file ]; then usage_file=$arg; fi
+  previous=$arg
+done
+if [ -n "$FAKE_HERMES_LOG" ]; then
+  {
+    echo call
+    echo "cwd=$(pwd -P)"
+    if [ -e hello.txt ]; then echo checkedOut=true; else echo checkedOut=false; fi
+    if env | grep -q '^GITHUB_'; then echo sawGithubEnv=true; else echo sawGithubEnv=false; fi
+    if [ -n "${ANTHROPIC_API_KEY+set}" ]; then echo sawAnthropicKey=true; else echo sawAnthropicKey=false; fi
+    echo "HOME=$HOME"
+    echo "HERMES_HOME=$HERMES_HOME"
+    echo "HERMES_WRITE_SAFE_ROOT=$HERMES_WRITE_SAFE_ROOT"
+    echo "OPENROUTER_API_KEY=$OPENROUTER_API_KEY"
+  } >>"$FAKE_HERMES_LOG"
+  printf '%s\0' "$@" >"$FAKE_HERMES_LOG.args"
+fi
+if [ -n "$FAKE_HERMES_FAIL" ]; then failed=true; completed=false; else failed=false; completed=true; fi
+printf '{"estimated_cost_usd":0.17,"cost_status":"estimated","api_calls":4,"completed":%s,"failed":%s}' "$completed" "$failed" >"$usage_file"
+if [ "$failed" = true ]; then
+  # Hermes prints the error and still exits 0.
+  echo 'API call failed after 3 retries: simulated failure' >&2
+  exit 0
+fi
+printf '%s' "$FAKE_HERMES_OUTPUT"

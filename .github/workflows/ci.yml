@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  install:
+    name: Install script (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/install.sh
+        env:
+          ACTION_REPOSITORY: ${{ github.repository }}
+
+  version:
+    name: Version bump
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require a new version when the binary changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if git diff --quiet "$BASE" HEAD -- Cargo.toml Cargo.lock src; then
+            echo "The binary's source is unchanged."
+            exit 0
+          fi
+          version() { sed -n 's/^version = "\([^"]*\)".*/\1/p' | head -n 1; }
+          old=$(git show "$BASE:Cargo.toml" 2>/dev/null | version || true)
+          new=$(version < Cargo.toml)
+          if [ "$old" = "$new" ]; then
+            echo "::error file=Cargo.toml::This PR changes the binary (src/ or Cargo.*) but keeps version $new. Bump the version in Cargo.toml so merging publishes a release with prebuilt binaries."
+            exit 1
+          fi
+          echo "Version ${old:-(none)} -> $new."

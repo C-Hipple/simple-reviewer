@@ -96,23 +96,16 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Check Node.js
-      id: node
+    # A prebuilt binary from this action's GitHub release; built from source only when there is none
+    # for this exact source (see scripts/install.sh).
+    - name: Install simple-reviewer
+      id: reviewer
       shell: bash
-      run: |
-        if command -v node >/dev/null && node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=18)?0:1)'; then
-          echo "ok=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "ok=false" >> "$GITHUB_OUTPUT"
-        fi
+      env:
+        ACTION_REPOSITORY: ${{ github.action_repository }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/install.sh"
 
-    - name: Set up Node.js
-      if: steps.node.outputs.ok != 'true'
-      uses: actions/setup-node@v4
-      with:
-        node-version: 24
-
-    - name: Find or install Claude Code
+    - name: Find Claude Code
       id: claude
       if: inputs.agent != 'hermes'
       shell: bash
@@ -121,11 +114,35 @@ runs:
       run: |
         if command -v claude >/dev/null && [ "$CLAUDE_VERSION" = "latest" ]; then
           echo "bin=$(command -v claude)" >> "$GITHUB_OUTPUT"
-        else
-          prefix="$RUNNER_TEMP/claude-code"
-          npm install --silent --no-fund --no-audit --prefix "$prefix" "@anthropic-ai/claude-code@$CLAUDE_VERSION"
-          echo "bin=$prefix/node_modules/.bin/claude" >> "$GITHUB_OUTPUT"
         fi
+
+    - name: Check Node.js
+      id: node
+      if: inputs.agent != 'hermes' && steps.claude.outputs.bin == ''
+      shell: bash
+      run: |
+        if command -v npm >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Node.js
+      if: inputs.agent != 'hermes' && steps.claude.outputs.bin == '' && steps.node.outputs.ok != 'true'
+      uses: actions/setup-node@v4
+      with:
+        node-version: 24
+
+    - name: Install Claude Code
+      id: claude-install
+      if: inputs.agent != 'hermes' && steps.claude.outputs.bin == ''
+      shell: bash
+      env:
+        CLAUDE_VERSION: ${{ inputs.claude-version }}
+      run: |
+        prefix="$RUNNER_TEMP/claude-code"
+        npm install --silent --no-fund --no-audit --prefix "$prefix" "@anthropic-ai/claude-code@$CLAUDE_VERSION"
+        echo "bin=$prefix/node_modules/.bin/claude" >> "$GITHUB_OUTPUT"
 
     - name: Check Python
       id: python
@@ -169,10 +186,11 @@ runs:
         ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
         CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude-code-oauth-token }}
         OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
+        REVIEWER_BIN: ${{ steps.reviewer.outputs.bin }}
         REVIEWER_AGENT: ${{ inputs.agent }}
         REVIEWER_HERMES_BIN: ${{ steps.hermes.outputs.bin }}
         REVIEWER_GITHUB_TOKEN: ${{ inputs.github-token }}
-        REVIEWER_CLAUDE_BIN: ${{ steps.claude.outputs.bin }}
+        REVIEWER_CLAUDE_BIN: ${{ steps.claude.outputs.bin || steps.claude-install.outputs.bin }}
         REVIEWER_MIN_RATING: ${{ inputs.min-rating }}
         REVIEWER_BLOCKING: ${{ inputs.blocking }}
         REVIEWER_MODEL: ${{ inputs.model }}
@@ -183,4 +201,4 @@ runs:
         REVIEWER_REVIEW_DRAFTS: ${{ inputs.review-drafts }}
         REVIEWER_CHECKOUT: ${{ inputs.checkout }}
         REVIEWER_PR_NUMBER: ${{ inputs.pr-number }}
-      run: node "$GITHUB_ACTION_PATH/src/action.ts"
+      run: '"$REVIEWER_BIN"'

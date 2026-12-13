@@ -1,0 +1,23 @@
+#!/bin/sh
+# Stand-in for the `claude` CLI in tests: records how it was invoked and prints the JSON
+# result given in FAKE_CLAUDE_OUTPUT (a structured review object).
+#
+# Each call appends "call" and key=value lines to $FAKE_CLAUDE_LOG and writes its arguments,
+# NUL-separated, to $FAKE_CLAUDE_LOG.args.
+prompt=$(cat)
+if [ -n "$FAKE_CLAUDE_LOG" ]; then
+  {
+    echo call
+    echo "cwd=$(pwd -P)"
+    if [ -e hello.txt ]; then echo checkedOut=true; else echo checkedOut=false; fi
+    if env | grep -q '^GITHUB_'; then echo sawGithubEnv=true; else echo sawGithubEnv=false; fi
+  } >>"$FAKE_CLAUDE_LOG"
+  printf '%s\0' "$@" >"$FAKE_CLAUDE_LOG.args"
+  printf '%s' "$prompt" >"$FAKE_CLAUDE_LOG.prompt"
+fi
+if [ -n "$FAKE_CLAUDE_FAIL" ]; then
+  echo 'simulated failure' >&2
+  exit 1
+fi
+review=${FAKE_CLAUDE_OUTPUT:-'{}'}
+printf '{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"total_cost_usd":0.42,"duration_ms":1234,"num_turns":3}' "$review"
