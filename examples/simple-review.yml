@@ -1,6 +1,6 @@
-# Copy to .github/workflows/claude-review.yml in the repository you want reviewed, then add the
-# job ("Claude Code review") as a required status check in a branch ruleset or branch protection.
-name: Claude Code review
+# Copy to .github/workflows/simple-review.yml in the repository you want reviewed, then add the
+# job ("simple-review") as a required status check in a branch ruleset or branch protection.
+name: simple-review
 
 on:
   pull_request:
@@ -8,7 +8,7 @@ on:
 
 # A new push cancels the review of the commit it replaces.
 concurrency:
-  group: claude-review-${{ github.event.pull_request.number }}
+  group: simple-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 permissions:
@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   review:
-    name: Claude Code review
+    name: simple-review
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
