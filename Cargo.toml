@@ -2,7 +2,7 @@
 name = "simple-reviewer"
 # Bump this with any change under src/ or to Cargo.*: merging to main then publishes release
 # v<version> with prebuilt binaries, which action.yml downloads (see scripts/install.sh).
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 description = "GitHub Action that reviews pull requests with Claude Code or its own agent harness and gates merges on the result"
@@ -15,6 +15,7 @@ regex-lite = "0.1.9"
 serde = { version = "1.0.228", features = ["derive"] }
 # preserve_order keeps the review schema's keys in the order they are written.
 serde_json = { version = "1.0.145", features = ["preserve_order"] }
+serde_yaml_ng = "0.10.0"
 tempfile = "3.27.0"
 ureq = "3.6.0"
 

@@ -4,6 +4,10 @@
 #
 # Each call appends "call" and key=value lines to $FAKE_CLAUDE_LOG and writes its arguments,
 # NUL-separated, to $FAKE_CLAUDE_LOG.args.
+#
+# When several reviews run at once, FAKE_CLAUDE_DIR tells them apart by model: the result comes
+# from $FAKE_CLAUDE_DIR/<model>.json (the run fails when there is none) and the system prompt goes
+# to $FAKE_CLAUDE_DIR/<model>.system.
 prompt=$(cat)
 if [ -n "$FAKE_CLAUDE_LOG" ]; then
   {
@@ -20,4 +24,15 @@ if [ -n "$FAKE_CLAUDE_FAIL" ]; then
   exit 1
 fi
 review=${FAKE_CLAUDE_OUTPUT:-'{}'}
+if [ -n "$FAKE_CLAUDE_DIR" ]; then
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --model) model=$2 ;;
+      --append-system-prompt) system=$2 ;;
+    esac
+    shift
+  done
+  printf '%s' "$system" >"$FAKE_CLAUDE_DIR/$model.system"
+  review=$(cat "$FAKE_CLAUDE_DIR/$model.json") || exit 1
+fi
 printf '{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"total_cost_usd":0.42,"duration_ms":1234,"num_turns":3}' "$review"

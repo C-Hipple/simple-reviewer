@@ -11,6 +11,7 @@ mod env;
 mod git;
 mod github;
 mod harness;
+mod kind;
 mod process;
 mod review;
 mod text;

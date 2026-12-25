@@ -22,6 +22,12 @@ fn severity_label(severity: Severity) -> &'static str {
     }
 }
 
+/// The severity, and which specialized review the comment is from.
+fn comment_label(comment: &Comment) -> String {
+    let severity = severity_label(comment.severity);
+    comment.review.map_or_else(|| severity.to_string(), |review| format!("{severity} ({review})"))
+}
+
 pub fn stars(rating: u8) -> String {
     let filled = usize::from(rating.min(5));
     format!("{}{}", "★".repeat(filled), "☆".repeat(5 - filled))
@@ -41,7 +47,7 @@ fn resolve_path(path: &str, index: &DiffIndex) -> Option<String> {
 }
 
 pub fn format_comment_body(comment: &Comment) -> String {
-    let label = severity_label(comment.severity);
+    let label = comment_label(comment);
     let body = truncate(comment.body.trim(), MAX_BODY_CHARS);
     if body.starts_with("```") { format!("{label}\n\n{body}") } else { format!("{label}: {body}") }
 }
@@ -114,21 +120,42 @@ pub fn evaluate_gate(review: &Review, min_rating: u8) -> Gate {
     Gate { passed: reasons.is_empty(), reasons }
 }
 
+/// One review's part of the summary.
+pub struct Section<'a> {
+    pub title: &'a str,
+    pub status: String,
+    /// None when the review could not run.
+    pub review: Option<&'a Review>,
+}
+
 pub struct BodyOptions<'a> {
-    /// How the reviewer is named ("Claude Code" or "Hermes").
+    /// How the reviewer is named ("Claude Code" or a model).
     pub name: &'a str,
+    /// The lowest rating; None when a review could not run.
+    pub rating: Option<u8>,
     pub status: &'a str,
     pub unplaced: &'a [Comment],
     pub footer: &'a str,
 }
 
-pub fn build_review_body(review: &Review, options: &BodyOptions) -> String {
-    let mut parts = vec![
-        format!("### {} review: {} ({}/5)", options.name, stars(review.rating), review.rating),
-        options.status.to_string(),
-    ];
-    if !review.summary.trim().is_empty() {
-        parts.push(review.summary.trim().to_string());
+/// ": ★★★★☆ (4/5)", or nothing without a rating.
+pub fn rating_suffix(rating: Option<u8>) -> String {
+    rating.map(|rating| format!(": {} ({rating}/5)", stars(rating))).unwrap_or_default()
+}
+
+/// The summary: every review's result joined into one text. A lone review needs no headings of
+/// its own.
+pub fn build_review_body(sections: &[Section], options: &BodyOptions) -> String {
+    let mut parts =
+        vec![format!("### {} review{}", options.name, rating_suffix(options.rating)), options.status.to_string()];
+    for section in sections {
+        if sections.len() > 1 {
+            parts.push(format!("#### {}{}", section.title, rating_suffix(section.review.map(|r| r.rating))));
+            parts.push(section.status.clone());
+        }
+        if let Some(review) = section.review.filter(|r| !r.summary.trim().is_empty()) {
+            parts.push(review.summary.trim().to_string());
+        }
     }
     if !options.unplaced.is_empty() {
         let items: Vec<String> = options
@@ -137,13 +164,7 @@ pub fn build_review_body(review: &Review, options: &BodyOptions) -> String {
             .map(|c| {
                 let old = if c.side == Side::Left { "old " } else { "" };
                 let start = c.start_line.map(|s| format!("{s}-")).unwrap_or_default();
-                format!(
-                    "{} · `{}` {old}line {start}{}\n\n{}",
-                    severity_label(c.severity),
-                    c.path,
-                    c.line,
-                    c.body.trim()
-                )
+                format!("{} · `{}` {old}line {start}{}\n\n{}", comment_label(c), c.path, c.line, c.body.trim())
             })
             .collect();
         parts.push(format!(
@@ -179,6 +200,7 @@ mod tests {
             side: Side::Right,
             severity: Severity::Minor,
             body: "Consider this.".into(),
+            review: None,
         };
         f(&mut c);
         c
@@ -283,24 +305,64 @@ mod tests {
             c.severity = Severity::Major;
             c.body = "Outside the diff.".into();
         })];
+        let review = review(|r| r.rating = 3);
         let body = build_review_body(
-            &review(|r| {
-                r.rating = 3;
-                r.verdict = Verdict::Comment;
-            }),
+            &[Section { title: "General", status: "❌ **Blocking**".into(), review: Some(&review) }],
             &BodyOptions {
                 name: "Claude Code",
+                rating: Some(3),
                 status: "❌ **Blocking**",
                 unplaced: &unplaced,
                 footer: "<sub>abcdef1</sub>",
             },
         );
         assert!(body.contains("★★★☆☆ (3/5)"));
-        assert!(body.contains("Blocking"));
+        assert_eq!(body.matches("Blocking").count(), 1);
+        assert!(!body.contains("General"), "a lone review has no section heading");
         assert!(body.contains("Adds a thing."));
         assert!(body.contains("1 comment(s) on lines outside the diff"));
         assert!(body.contains("`a.ts` line 40"));
         assert!(body.contains("abcdef1"));
+    }
+
+    #[test]
+    fn body_joins_the_reviews_and_labels_their_comments() {
+        let (general, security) = (review(|_| {}), review(|r| r.summary = "Not safe to merge.".into()));
+        let unplaced = [comment(|c| c.review = Some("Security"))];
+        let section = |title, review| Section { title, status: format!("{title} status"), review };
+        let body = build_review_body(
+            &[section("General", Some(&general)), section("Security", Some(&security)), section("Slop", None)],
+            &BodyOptions {
+                name: "Claude Code",
+                rating: None,
+                status: "overall",
+                unplaced: &unplaced,
+                footer: "footer",
+            },
+        );
+        let expected = "### Claude Code review
+
+overall
+
+#### General: ★★★★★ (5/5)
+
+General status
+
+Adds a thing.
+
+#### Security: ★★★★★ (5/5)
+
+Security status
+
+Not safe to merge.
+
+#### Slop
+
+Slop status
+
+<details>";
+        assert!(body.starts_with(expected), "{body}");
+        assert!(body.contains("🟡 **Minor** (Security) · `a.ts` line 2"), "{body}");
     }
 
     #[test]

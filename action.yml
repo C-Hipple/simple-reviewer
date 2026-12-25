@@ -8,6 +8,13 @@ branding:
   color: orange
 
 inputs:
+  reviews:
+    description: >-
+      Which reviews to run: general, architecture, security, slop. Either a list of names, or a YAML mapping from each
+      name to its settings (model, effort, instructions, min-rating, blocking, max-budget-usd), which override this
+      action's inputs of the same name; instructions are added to them. They run at once and their results are joined.
+    required: false
+    default: general
   agent:
     description: >-
       Which agent runs the review: claude (Claude Code, the default) or builtin (this action's own agent harness,
@@ -37,11 +44,11 @@ inputs:
     required: false
     default: ${{ github.token }}
   min-rating:
-    description: Lowest rating (1-5) that passes. Any critical or major finding fails regardless.
+    description: Lowest rating (1-5) that passes, for each review. Any critical or major finding fails regardless.
     required: false
     default: '4'
   blocking:
-    description: Fail the job when the review does not pass. Set to false for advisory-only reviews.
+    description: Fail the job when a review does not pass. Set to false for advisory-only reviews.
     required: false
     default: 'true'
   model:
@@ -84,16 +91,16 @@ inputs:
 
 outputs:
   rating:
-    description: Rating from 1 to 5.
+    description: Rating from 1 to 5, the lowest of the reviews. Not set when a review could not run.
     value: ${{ steps.review.outputs.rating }}
   verdict:
-    description: approve, comment or request_changes.
+    description: approve, comment or request_changes, the worst of the reviews. Not set when a review could not run.
     value: ${{ steps.review.outputs.verdict }}
   passed:
-    description: Whether the review passed the gate.
+    description: Whether every review passed the gate.
     value: ${{ steps.review.outputs.passed }}
   cost-usd:
-    description: What the review cost, as reported by Claude Code or OpenRouter, or estimated from list prices for the Claude API.
+    description: What the reviews cost together, as reported by Claude Code or OpenRouter, or estimated from list prices for the Claude API.
     value: ${{ steps.review.outputs.cost-usd }}
   summary-url:
     description: Link to the summary comment on the PR.
@@ -158,6 +165,7 @@ runs:
         CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude-code-oauth-token }}
         OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
         REVIEWER_BIN: ${{ steps.reviewer.outputs.bin }}
+        REVIEWER_REVIEWS: ${{ inputs.reviews }}
         REVIEWER_AGENT: ${{ inputs.agent }}
         REVIEWER_PROVIDER: ${{ inputs.provider }}
         REVIEWER_GITHUB_TOKEN: ${{ inputs.github-token }}

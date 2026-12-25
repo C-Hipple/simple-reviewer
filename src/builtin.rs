@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow, bail};
 use regex_lite::Regex;
 use serde_json::Value;
 
-use crate::claude::{AgentRun, SYSTEM_PROMPT, review_schema, validate_review};
+use crate::claude::{AgentRun, review_schema, validate_review};
 use crate::env::Env;
 use crate::harness::anthropic::{self, Anthropic};
 use crate::harness::model::{Model, ToolSpec};
@@ -51,6 +51,8 @@ impl Provider {
 
 #[derive(Debug, Clone)]
 pub struct BuiltinOptions {
+    /// Marks this run's lines in the job log.
+    pub label: &'static str,
     pub provider: Provider,
     pub model: String,
     pub effort: Option<String>,
@@ -58,20 +60,10 @@ pub struct BuiltinOptions {
     pub cwd: PathBuf,
     /// More directories the model may read, e.g. one holding a diff too large to inline.
     pub read_dirs: Vec<PathBuf>,
+    pub system_prompt: String,
     pub prompt: String,
-    pub extra_instructions: Option<String>,
     pub timeout: Duration,
     pub max_budget_usd: Option<f64>,
-}
-
-pub fn system_prompt(extra_instructions: Option<&str>) -> String {
-    let mut prompt = format!(
-        "{SYSTEM_PROMPT}\n\nSubmit your review by calling the `{SUBMIT_TOOL}` tool: its input is the required JSON format, and calling it ends the review."
-    );
-    if let Some(extra) = extra_instructions {
-        prompt.push_str(&format!("\n\nAdditional review instructions from the repository owner:\n{extra}"));
-    }
-    prompt
 }
 
 pub fn submit_tool() -> ToolSpec {
@@ -110,10 +102,14 @@ pub fn run_builtin(options: &BuiltinOptions, env: &Env) -> Result<AgentRun> {
     let model = model(options, env)?;
     let workspace = Workspace::new(&options.cwd, &options.read_dirs)?;
     let tools = tools::read_only(&workspace);
-    let system = system_prompt(options.extra_instructions.as_deref());
+    let system = format!(
+        "{}\n\nSubmit your review by calling the `{SUBMIT_TOOL}` tool: its input is the required JSON format, and calling it ends the review.",
+        options.system_prompt
+    );
     let validate = |input: &Value| validate_review(input).map(|_| ());
     let deadline = Instant::now().checked_add(options.timeout);
     let task = Task {
+        label: options.label,
         system: &system,
         prompt: &options.prompt,
         tools: &tools,
@@ -131,7 +127,8 @@ pub fn run_builtin(options: &BuiltinOptions, env: &Env) -> Result<AgentRun> {
     let usage = &outcome.usage;
     let cost = usage.cost_usd.map(|c| format!(", ${c:.2}")).unwrap_or_default();
     println!(
-        "{} finished in {} turn(s): {} input, {} cached, {} output tokens{cost}.",
+        "[{}] {} finished in {} turn(s): {} input, {} cached, {} output tokens{cost}.",
+        options.label,
         model.name(),
         outcome.turns,
         usage.input_tokens + usage.cache_write_tokens,
@@ -167,15 +164,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn system_prompt_explains_submitting_and_carries_owner_instructions() {
-        let prompt = system_prompt(Some("We use tabs."));
-        assert!(prompt.starts_with(SYSTEM_PROMPT));
-        assert!(prompt.contains("`submit_review` tool"));
-        assert!(prompt.ends_with("We use tabs."));
-        assert_eq!(submit_tool().input_schema, review_schema());
-    }
-
-    #[test]
     fn extracts_bare_fenced_and_wrapped_json() {
         let review = json!({ "rating": 4, "verdict": "approve", "summary": "ok", "comments": [] });
         assert_eq!(extract_json(&review.to_string()), Some(review.clone()));
@@ -188,13 +176,14 @@ mod tests {
     #[test]
     fn needs_the_provider_key() {
         let options = BuiltinOptions {
+            label: "general",
             provider: Provider::OpenRouter,
             model: "openai/gpt-5.5".into(),
             effort: None,
             cwd: std::env::temp_dir(),
             read_dirs: vec![],
+            system_prompt: String::new(),
             prompt: String::new(),
-            extra_instructions: None,
             timeout: Duration::from_secs(60),
             max_budget_usd: None,
         };
