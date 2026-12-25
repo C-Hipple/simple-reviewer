@@ -45,6 +45,8 @@ pub struct FinishTool<'a> {
 }
 
 pub struct Task<'a> {
+    /// Marks this task's lines in the job log, where tasks that run at once interleave.
+    pub label: &'a str,
     pub system: &'a str,
     pub prompt: &'a str,
     pub tools: &'a [Box<dyn Tool>],
@@ -113,7 +115,7 @@ pub fn run(model: &dyn Model, task: &Task) -> Result<Outcome> {
 
         let mut results = Vec::new();
         for call in &reply.tool_calls {
-            log_call(turn, call, finish_name);
+            log_call(task.label, turn, call, finish_name);
             let (content, is_error) = match (&task.finish, &call.input) {
                 (Some(finish), input) if finish.spec.name == call.name => match input {
                     Ok(input) => match (finish.validate)(input) {
@@ -153,7 +155,7 @@ pub fn run(model: &dyn Model, task: &Task) -> Result<Outcome> {
                     None => None,
                 };
                 if let Some(limit) = limit {
-                    println!("  reached the {limit}; asking the model to finish");
+                    println!("  [{}] reached the {limit}; asking the model to finish", task.label);
                     wrap_up = Some(WRAP_UP_TURNS - 1);
                     let next = match finish_name {
                         Some(name) => {
@@ -173,13 +175,13 @@ pub fn run(model: &dyn Model, task: &Task) -> Result<Outcome> {
 
 /// One line per tool call in the job log. The arguments come from untrusted input, so they are
 /// shown escaped (no newlines that could start a workflow command).
-fn log_call(turn: u32, call: &ToolCall, finish_name: Option<&str>) {
+fn log_call(label: &str, turn: u32, call: &ToolCall, finish_name: Option<&str>) {
     let arguments = match &call.input {
         _ if Some(call.name.as_str()) == finish_name => String::new(),
         Ok(input) => format!("{:?}", head(&input.to_string(), 160)),
         Err(raw) => format!("invalid {:?}", head(raw, 80)),
     };
-    println!("  turn {turn}: {:?} {arguments}", call.name);
+    println!("  [{label}] turn {turn}: {:?} {arguments}", call.name);
 }
 
 #[cfg(test)]
@@ -273,6 +275,7 @@ mod tests {
 
     fn task<'a>(tools: &'a [Box<dyn Tool>], max_turns: u32, max_cost_usd: Option<f64>) -> Task<'a> {
         Task {
+            label: "test",
             system: "system",
             prompt: "do it",
             tools,

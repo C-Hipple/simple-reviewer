@@ -370,6 +370,91 @@ fn fails_the_job_and_says_so_on_the_pr_when_claude_code_fails() {
     assert!(summaries[0].body["body"].as_str().unwrap().contains("could not run"));
 }
 
+const THREE_REVIEWS: &str = "
+general: { model: m-general }
+security: { model: m-security, instructions: Tenants are isolated. }
+slop: { model: m-slop, blocking: false }
+";
+
+/// Run `THREE_REVIEWS`, with a result for each review in `results`. The others fail.
+fn run_three_reviews(h: &Harness, results: &[(&str, Value)]) -> RunResult {
+    let dir = h.work.path();
+    for (name, review) in results {
+        fs::write(dir.join(format!("m-{name}.json")), review.to_string()).unwrap();
+    }
+    h.run(None, &[("REVIEWER_REVIEWS", THREE_REVIEWS), ("FAKE_CLAUDE_DIR", dir.to_str().unwrap())])
+}
+
+fn finding(severity: &str, body: &str) -> Value {
+    json!([{ "path": "hello.txt", "line": 2, "side": "RIGHT", "severity": severity, "body": body }])
+}
+
+#[test]
+fn joins_the_results_of_several_reviews() {
+    let h = Harness::new(Setup::default());
+    let result = run_three_reviews(
+        &h,
+        &[
+            ("general", json!({ "rating": 5, "verdict": "approve", "summary": "Adds a line.", "comments": [] })),
+            (
+                "security",
+                json!({ "rating": 2, "verdict": "request_changes", "summary": "Not safe.", "comments": finding("critical", "Injection.") }),
+            ),
+            (
+                "slop",
+                json!({ "rating": 3, "verdict": "comment", "summary": "Trim it.", "comments": finding("minor", "Not needed.") }),
+            ),
+        ],
+    );
+    assert_eq!(result.code, 1, "{}", result.stdout);
+
+    let reviews = h.posted("POST", "/repos/o/r/pulls/7/reviews");
+    assert_eq!(reviews.len(), 1, "one review holds every inline comment");
+    let bodies: Vec<&str> =
+        reviews[0].body["comments"].as_array().unwrap().iter().map(|c| c["body"].as_str().unwrap()).collect();
+    assert_eq!(bodies, ["🔴 **Critical** (Security): Injection.", "🟡 **Minor** (Slop): Not needed."]);
+
+    let summaries = h.posted("POST", "/repos/o/r/issues/7/comments");
+    assert_eq!(summaries.len(), 1);
+    let summary = summaries[0].body["body"].as_str().unwrap();
+    let expected = [
+        "### Claude Code review: ★★☆☆☆ (2/5)\n\n🛑 **Blocking**: security review.",
+        "#### General: ★★★★★ (5/5)\n\n✅ **Passed**",
+        "#### Security: ★★☆☆☆ (2/5)\n\n🛑 **Blocking**: 1 critical/major finding(s)",
+        "#### Slop: ★★★☆☆ (3/5)\n\n⚠️ **Issues found**: rating 3/5",
+    ];
+    let positions: Vec<Option<usize>> = expected.iter().map(|part| summary.find(part)).collect();
+    assert!(positions.iter().all(Option::is_some) && positions.is_sorted(), "{summary}");
+
+    assert!(result.stdout.contains("::error::Claude Code (security) review: 1 critical/major"), "{}", result.stdout);
+    assert!(result.stdout.contains("::warning::Claude Code (slop) review: rating 3/5"), "{}", result.stdout);
+    for line in ["rating=2", "verdict=request_changes", "passed=false", "cost-usd=1.26"] {
+        assert!(has_line(&result.outputs, line), "{line}: {}", result.outputs);
+    }
+
+    let system = |name: &str| fs::read_to_string(h.work.path().join(format!("m-{name}.system"))).unwrap();
+    assert!(system("security").contains("This is a security review"));
+    assert!(system("security").contains("the same pull request: General, Slop."));
+    assert!(system("security").ends_with("Tenants are isolated."));
+    assert!(system("slop").contains("This is a slop review") && !system("slop").contains("Tenants"));
+}
+
+#[test]
+fn fails_the_job_but_posts_the_rest_when_one_review_cannot_run() {
+    let h = Harness::new(Setup::default());
+    let good = json!({ "rating": 5, "verdict": "approve", "summary": "Good.", "comments": [] });
+    let result = run_three_reviews(&h, &[("general", good.clone()), ("security", good)]);
+    assert_eq!(result.code, 1, "{}", result.stdout);
+    assert!(result.stdout.contains("::error::Claude Code (slop) review failed: "), "{}", result.stdout);
+    let summaries = h.posted("POST", "/repos/o/r/issues/7/comments");
+    let summary = summaries[0].body["body"].as_str().unwrap();
+    assert!(summary.contains("### Claude Code review\n\n🛑 **Blocking**: slop review could not run."), "{summary}");
+    assert!(summary.contains("#### Security: ★★★★★ (5/5)"), "{summary}");
+    assert!(summary.contains("#### Slop\n\n❌ **The review could not run**"), "{summary}");
+    assert!(has_line(&result.outputs, "passed=false"));
+    assert!(!result.outputs.contains("rating="), "{}", result.outputs);
+}
+
 /// A response the fake model API sends, in order.
 struct Canned {
     status: u16,

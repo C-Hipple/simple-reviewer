@@ -42,6 +42,16 @@ jobs:
           # model: ${{ vars.REVIEWER_MODEL }}
           # anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}     # the Claude API
           # openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}   # OpenRouter
+          # Each review is its own agent run (and cost). They run at once, and their results are joined.
+          # Settings under a name override the inputs below for that review; remove a name to drop it.
+          reviews: |
+            general:
+            architecture:
+            security:
+              # effort: max
+              # instructions: Every query must be scoped to the caller's tenant.
+            slop:
+              blocking: false   # advisory: report, but don't fail the check
           min-rating: 4
           # effort: high             # default
           # instructions: We care most about SQL injection and missing migrations.

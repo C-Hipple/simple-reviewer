@@ -45,6 +45,40 @@ jobs:
 
 **3. Make it block merges.** Open a PR so the check runs once. Then go to *Settings → Rules → Rulesets* (or *Branches → Branch protection*), require status checks to pass, and add **simple-review**.
 
+### Choosing the reviews
+
+By default one general review runs. Set `reviews` to run more, each as its own agent with its own prompt:
+
+| Review | What it checks |
+| --- | --- |
+| `general` | Bugs, security, breaking changes, missing tests |
+| `architecture` | Whether the change is in line with the project's structure: placement, boundaries, existing patterns, reuse |
+| `security` | Vulnerabilities the change introduces that an attacker could realistically exploit |
+| `slop` | Code the change doesn't need, above all defensive code for things that won't happen. It aims to keep the change minimal |
+
+Name the ones you want (`reviews: general, security`), or configure each one with YAML:
+
+```yaml
+      - uses: C-Hipple/simple-reviewer@main
+        with:
+          claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          instructions: This is a multi-tenant billing service.   # every review gets this
+          reviews: |
+            general:
+            architecture:
+              instructions: HTTP handlers stay thin; business logic belongs in services/.
+            security:
+              effort: max
+              min-rating: 5
+            slop:
+              model: sonnet
+              blocking: false
+```
+
+A review can set `model`, `effort`, `instructions`, `min-rating`, `blocking` and `max-budget-usd`. Its `instructions` are added to the action's; the others replace the action's input of the same name. The agent, provider credentials and timeout are shared.
+
+The reviews run at the same time, and each is told what the others cover so they don't report the same problem. The results are joined: one summary comment with a section per review, and one set of inline comments, each marked with the review it came from. The overall rating is the lowest one. The check fails when any review with `blocking: true` fails its gate, or when any review can't run. Each review is billed separately, so four reviews cost roughly four times as much as one.
+
 ### The built-in agent
 
 Set `agent: builtin` to review without Claude Code. The action then runs its own agent harness: it calls the model's API directly, gives the model three read-only tools of its own (`Read`, `Grep` and `Glob`, confined to the checkout), and takes the review from a `submit_review` tool whose input is the review. Claude Code stays the default; the built-in agent is for specialized reviews you want full control over (the prompt, the tools, the loop, the model and provider).
@@ -83,31 +117,32 @@ How it runs:
 
 - **When it runs**: on open, reopen, each push, and when a draft is marked ready. A draft passes without being reviewed. A new push cancels the review of the commit it replaces. To review again without pushing, re-run the job.
 - **Inline comments**: a review (never an approval) with one comment per finding, tagged 🔴 critical, 🟠 major, 🟡 minor or ⚪ nit. Critical and major findings also show as error annotations on the check.
-- **Summary comment**: one comment with the rating, the verdict and anything that couldn't go inline. Each push edits this comment in place, so new comments don't pile up. The same text goes into the job summary.
+- **Summary comment**: one comment with the rating, the verdict, each review's findings and anything that couldn't go inline. Each push edits this comment in place, so new comments don't pile up. The same text goes into the job summary.
 - **The gate**: the job fails when there is any critical or major finding, when the rating is below `min-rating`, or when the reviewer asks for changes. It also fails if the review can't run, so a broken setup can't let a PR through. Set `blocking: false` to only warn.
 
 ### Inputs
 
 | Input | Default | Meaning |
 | --- | --- | --- |
+| `reviews` | `general` | Which reviews to run, and their settings (see [Choosing the reviews](#choosing-the-reviews)) |
 | `agent` | `claude` | `claude` (Claude Code) or `builtin` (the built-in agent) |
 | `provider` | inferred | Where the built-in agent's model runs: `anthropic` or `openrouter` (see [The built-in agent](#the-built-in-agent)) |
 | `claude-code-oauth-token` / `anthropic-api-key` | | Claude credential for `agent: claude` (one is needed unless the runner is already logged in). The built-in agent needs `anthropic-api-key` for `provider: anthropic` |
 | `openrouter-api-key` | | OpenRouter key, needed for the built-in agent with `provider: openrouter` |
 | `github-token` | `github.token` | Needs `pull-requests: write` and `contents: read` |
-| `min-rating` | `4` | Lowest rating that passes |
+| `min-rating` | `4` | Lowest rating that passes, for each review |
 | `blocking` | `true` | `false` turns failures into warnings |
 | `model` | `claude-opus-5-5` (`anthropic/claude-opus-5.5` on OpenRouter) | A Claude model name, or an OpenRouter model slug for the built-in agent |
 | `effort` | `high` | `low` … `max` |
 | `max-budget-usd` | | Spending cap per review. The built-in agent asks the model to wrap up once the cost reaches it |
-| `timeout-minutes` | `20` | Kill a review that runs longer |
+| `timeout-minutes` | `20` | Kill a review that runs longer. Applies to each review; they run at once |
 | `instructions` | | Extra guidance added to the reviewer prompt |
 | `review-drafts` | `false` | Also review draft PRs |
 | `checkout` | `true` | `false` reviews from the diff alone |
 | `pr-number` | | PR to review on non-`pull_request` triggers such as `workflow_dispatch` |
 | `claude-version` | `latest` | Claude Code version to install if the runner has none. Any other value always installs that version |
 
-Outputs: `rating`, `verdict`, `passed`, `cost-usd`, `summary-url`.
+Outputs: `rating` and `verdict` (the worst of the reviews, not set when one couldn't run), `passed`, `cost-usd` (all reviews together), `summary-url`.
 
 ### Posting under your own name
 
@@ -170,6 +205,8 @@ cargo fmt
 
 **Releasing.** A PR that changes `src/` or `Cargo.*` must also bump `version` in `Cargo.toml` (CI checks this). When it merges, the Release workflow builds the binaries and publishes release `v<version>` with them. If a change lands without a bump, that workflow fails, and the action builds from source until the next bump. Releases carry build provenance: `gh attestation verify simple-reviewer-<target>.tar.gz -R C-Hipple/simple-reviewer`.
 
-Code layout: `action.yml` + `scripts/install.sh` (fetches or builds the binary), `src/action.rs` (the entry point), `src/claude.rs` (prompt, schema, Claude Code invocation and output parsing), `src/builtin.rs` (the review on the built-in agent harness), `src/harness/` (the agent harness: the tool loop in `mod.rs`, the Claude API and OpenRouter clients, the built-in tools), `src/diff.rs` (diff parsing and line numbering), `src/review.rs` (comment placement, merge gate, review text), `src/github.rs` (REST calls), `src/git.rs` (sandboxed checkout), `src/process.rs` (running a CLI with a timeout).
+Code layout: `action.yml` + `scripts/install.sh` (fetches or builds the binary), `src/action.rs` (the entry point), `src/kind.rs` and `src/prompts/` (the reviews and their prompts), `src/claude.rs` (user prompt, schema, Claude Code invocation and output parsing), `src/builtin.rs` (the review on the built-in agent harness), `src/harness/` (the agent harness: the tool loop in `mod.rs`, the Claude API and OpenRouter clients, the built-in tools), `src/diff.rs` (diff parsing and line numbering), `src/review.rs` (comment placement, merge gate, review text), `src/github.rs` (REST calls), `src/git.rs` (sandboxed checkout), `src/process.rs` (running a CLI with a timeout).
+
+**Adding a review.** Write its prompt in `src/prompts/<name>.md` (what to look for, a rating rubric, what the summary says) and add an entry to `KINDS` in `src/kind.rs`. It is then available in `reviews`; add it to the table above and to the input's description in `action.yml`.
 
 The harness is general: a task is a system prompt, a prompt, a set of tools (anything that implements `harness::tools::Tool`) and optionally a finish tool whose validated input is the task's result. To build another specialized reviewer, give it its own prompt, tools and finish schema, the way `src/builtin.rs` does for the review.
