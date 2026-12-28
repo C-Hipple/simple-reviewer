@@ -1,5 +1,7 @@
 # simple-reviewer
 
+<img src="assets/icon.png" alt="simple-review icon: a checkmark between code brackets" width="128">
+
 Reviews pull requests with Claude Code, or with its own built-in agent harness, which calls the Claude API or any model on [OpenRouter](https://openrouter.ai) directly. It posts inline comments and a summary with a rating out of 5. When the review finds blocking problems, it fails a CI check, so a required check keeps the PR from merging (the same flow as Greptile or CodeRabbit).
 
 It runs inside the target repository's own CI as a GitHub Action. There is no server to host.
